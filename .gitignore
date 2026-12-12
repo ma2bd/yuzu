@@ -1,5 +1,8 @@
 /.lake
 /build
+/docbuild/.lake
+/docbuild/lake-manifest.json
+/docs/docs
 *.olean
 *.ilean
 *.c

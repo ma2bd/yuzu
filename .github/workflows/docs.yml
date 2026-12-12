@@ -1,0 +1,42 @@
+name: Documentation
+
+on:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy-docs:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: https://ma2bd.github.io/yuzu/docs/
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Lean project
+        uses: leanprover/lean-action@v1
+        with:
+          build: true
+          test: false
+
+      - name: Build and deploy doc-gen4 API docs
+        id: docgen
+        uses: leanprover-community/docgen-action@main
+        with:
+          api-docs: true
+          blueprint: false
+          build-page: false
+          deploy: true
+          homepage: docs
