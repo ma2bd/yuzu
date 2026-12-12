@@ -285,6 +285,32 @@ def runElabTests : IO Unit := do
   | .ok ["a", "b", "c"] => pure ()
   | other => throw (IO.userError s!"GenericTokParser failed: {repr other}")
 
+  -- Chunked push (`Parser.parseArray`) test on CalcParser
+  let mut cp := CalcParser.Parser.init
+  match cp.parseArray #[.Num 2, .Plus] with
+  | .ok cp' => cp := cp'
+  | .error e => throw (IO.userError s!"CalcParser chunk 1 failed: {repr e}")
+  match cp.parseArray #[.Num 3, .Star, .Num 4] with
+  | .ok cp' => cp := cp'
+  | .error e => throw (IO.userError s!"CalcParser chunk 2 failed: {repr e}")
+  match cp.endOfInput with
+  | .ok 14 => pure ()
+  | other => throw (IO.userError s!"CalcParser chunked endOfInput failed: {repr other}")
+
+  -- Pull streaming (`parseStream` & `parseStreamWith`) tests
+  let streamToks : Array CalcParser.Token := #[.LParen, .Num 10, .Plus, .Num 5, .RParen, .Star, .Num 2]
+  match CalcParser.parseStream (fun i =>
+      if h : i < streamToks.size then some (streamToks[i], i + 1) else none) 0 with
+  | .ok 30 => pure ()
+  | other => throw (IO.userError s!"CalcParser.parseStream failed: {repr other}")
+
+  match CalcParser.parseStreamWith (LexErr := String) (fun i =>
+      if i == 1 then .error "bad char"
+      else if h : i < streamToks.size then .token streamToks[i] (i + 1)
+      else .eof) 0 with
+  | .error (.inl "bad char") => pure ()
+  | other => throw (IO.userError s!"CalcParser.parseStreamWith lex error failed: {repr other}")
+
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1
   let token := 2

@@ -23,6 +23,14 @@ inductive ReduceResult (Tok Err Val Extra : Type) where
   | ok (val : Val) (extra : Extra)
   | error (err : ParseError Tok Err)
 
+/-- Flat step result for pull-based streaming lexers (`parseStreamWith`).
+Avoids nested `Except` + `Option` + `Prod` allocations on every token. -/
+inductive StreamStep (Tok σ LexErr : Type) where
+  | token (tok : Tok) (next : σ)
+  | eof
+  | error (err : LexErr)
+  deriving Repr, BEq
+
 /-- Pure, immutable push-parser state.
 - `states` is always non-empty; `states.back!` is the current LR state (stored as unboxed `UInt32`).
 - `values` holds the semantic values corresponding to shifted/reduced symbols (`values.size + 1 = states.size`).
@@ -352,6 +360,160 @@ def parseListSlice [Inhabited Val]
   let values : Array Val := Array.mkEmpty 32
   parseListSliceGo table classify reduceFn tokens states values extra 0
 
+/-- Chunked push loop feeding an `Array Tok` into an existing `(states, values, extra, cur)`
+without calling `finish`. Enables `BSmtLib`-style token batching with $O(1)$ memory. -/
+@[specialize]
+private partial def stepArraySliceGo [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Extra → ReduceResult Tok Err Val Extra)
+    (tokens : @& Array Tok)
+    (idx : USize)
+    (states : Array UInt32)
+    (values : Array Val)
+    (extra : Extra)
+    (cur : UInt32) : Except (ParseError Tok Err) (ParserState Val Extra) :=
+  if h : idx.toNat < tokens.size then
+    let tok := tokens.uget idx h
+    let (tid, tokVal) := classify tok
+    reduceLoop states values extra cur tok tid tokVal 1000000
+  else
+    .ok { states := states, values := values, extra := extra }
+where
+  reduceLoop (states : Array UInt32) (values : Array Val) (extra : Extra) (cur : UInt32)
+      (tok : Tok) (tid : UInt32) (tokVal : Val) (fuel : UInt32) :
+      Except (ParseError Tok Err) (ParserState Val Extra) :=
+    if fuel == 0 then
+      .error (.internalError "reduction limit exceeded (possible cyclic grammar)")
+    else
+      let code := table.lookupActionCodeFast cur tid
+      if code > 0 then
+        let nextState := code.toUInt32 - 1
+        stepArraySliceGo table classify reduceFn tokens (idx + 1)
+          (states.push nextState) (values.push tokVal) extra nextState
+      else if code < -1 then
+        let ruleId := (-code).toUInt32 - 1
+        let rIdx := ruleId.toUSize
+        let len := table.ruleLenFast rIdx
+        let lhs := table.ruleLhsFast rIdx
+        if len > values.size || len + 1 > states.size then
+          .error (.internalError s!"stack underflow reducing rule {ruleId}")
+        else
+          let splitIdx := values.size - len
+          match reduceFn ruleId values splitIdx extra with
+          | .error e => .error e
+          | .ok val extra' =>
+            let values' := updateValues values len splitIdx val
+            if len == 1 then
+              let topState := states[states.size - 2]!
+              let gotoCode := table.lookupGotoFast topState lhs
+              if gotoCode == 0 then
+                .error (.internalError s!"missing goto for state {topState}, non-terminal {lhs}")
+              else
+                let nextState := gotoCode - 1
+                let states' := states.set! (states.size - 1) nextState
+                reduceLoop states' values' extra' nextState tok tid tokVal (fuel - 1)
+            else
+              let (statesPopped, topState) := popStates states len
+              let gotoCode := table.lookupGotoFast topState lhs
+              if gotoCode == 0 then
+                .error (.internalError s!"missing goto for state {topState}, non-terminal {lhs}")
+              else
+                let nextState := gotoCode - 1
+                reduceLoop (statesPopped.push nextState) values' extra' nextState tok tid tokVal (fuel - 1)
+      else
+        .error (.syntaxError (some tok) (table.expectedTermNames cur.toNat))
+
+/-- Feed a batch/chunk of tokens into an existing push `ParserState` (fallible/stateful actions). -/
+@[inline]
+def stepArraySlice [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Extra → ReduceResult Tok Err Val Extra)
+    (p : ParserState Val Extra)
+    (tokens : @& Array Tok) : Except (ParseError Tok Err) (ParserState Val Extra) :=
+  let cur := p.states.back?.getD 0
+  stepArraySliceGo table classify reduceFn tokens 0 p.states p.values p.extra cur
+
+/-- Zero-buffer pull streaming loop (fallible/stateful actions + custom lexer error). -/
+@[specialize]
+private partial def parseStreamSliceGo [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Extra → ReduceResult Tok Err Val Extra)
+    (nextToken : σ → StreamStep Tok σ LexErr)
+    (lexState : σ)
+    (states : Array UInt32)
+    (values : Array Val)
+    (extra : Extra)
+    (cur : UInt32) : Except (Sum LexErr (ParseError Tok Err)) (Val × Extra) :=
+  match nextToken lexState with
+  | .error le => .error (.inl le)
+  | .eof =>
+    match finishSliceLoop table reduceFn states values extra cur 1000000 with
+    | .ok res => .ok res
+    | .error pe => .error (.inr pe)
+  | .token tok nextLex =>
+    let (tid, tokVal) := classify tok
+    reduceLoop nextLex states values extra cur tok tid tokVal 1000000
+where
+  reduceLoop (nextLex : σ) (states : Array UInt32) (values : Array Val) (extra : Extra)
+      (cur : UInt32) (tok : Tok) (tid : UInt32) (tokVal : Val) (fuel : UInt32) :
+      Except (Sum LexErr (ParseError Tok Err)) (Val × Extra) :=
+    if fuel == 0 then
+      .error (.inr (.internalError "reduction limit exceeded (possible cyclic grammar)"))
+    else
+      let code := table.lookupActionCodeFast cur tid
+      if code > 0 then
+        let nextState := code.toUInt32 - 1
+        parseStreamSliceGo table classify reduceFn nextToken nextLex
+          (states.push nextState) (values.push tokVal) extra nextState
+      else if code < -1 then
+        let ruleId := (-code).toUInt32 - 1
+        let rIdx := ruleId.toUSize
+        let len := table.ruleLenFast rIdx
+        let lhs := table.ruleLhsFast rIdx
+        if len > values.size || len + 1 > states.size then
+          .error (.inr (.internalError s!"stack underflow reducing rule {ruleId}"))
+        else
+          let splitIdx := values.size - len
+          match reduceFn ruleId values splitIdx extra with
+          | .error e => .error (.inr e)
+          | .ok val extra' =>
+            let values' := updateValues values len splitIdx val
+            if len == 1 then
+              let topState := states[states.size - 2]!
+              let gotoCode := table.lookupGotoFast topState lhs
+              if gotoCode == 0 then
+                .error (.inr (.internalError s!"missing goto for state {topState}, non-terminal {lhs}"))
+              else
+                let nextState := gotoCode - 1
+                let states' := states.set! (states.size - 1) nextState
+                reduceLoop nextLex states' values' extra' nextState tok tid tokVal (fuel - 1)
+            else
+              let (statesPopped, topState) := popStates states len
+              let gotoCode := table.lookupGotoFast topState lhs
+              if gotoCode == 0 then
+                .error (.inr (.internalError s!"missing goto for state {topState}, non-terminal {lhs}"))
+              else
+                let nextState := gotoCode - 1
+                reduceLoop nextLex (statesPopped.push nextState) values' extra' nextState tok tid tokVal (fuel - 1)
+      else
+        .error (.inr (.syntaxError (some tok) (table.expectedTermNames cur.toNat)))
+
+/-- Zero-buffer pull streaming driver (fallible/stateful actions + custom `LexErr`). -/
+@[inline]
+def parseStreamSlice [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Extra → ReduceResult Tok Err Val Extra)
+    (extra : Extra)
+    (nextToken : σ → StreamStep Tok σ LexErr)
+    (initLex : σ) : Except (Sum LexErr (ParseError Tok Err)) (Val × Extra) :=
+  let states : Array UInt32 := (Array.mkEmpty 32).push 0
+  let values : Array Val := Array.mkEmpty 32
+  parseStreamSliceGo table classify reduceFn nextToken initLex states values extra 0
+
 /-! ### Zero-allocation pure-action fast path (no `%extra_argument`, no fallible rules) -/
 
 @[specialize]
@@ -604,6 +766,152 @@ def parseListPure [Inhabited Val]
   let states : Array UInt32 := (Array.mkEmpty 32).push 0
   let values : Array Val := Array.mkEmpty 32
   parseListPureGo table classify reduceFn tokens states values 0
+
+/-- Chunked push loop for pure-action parsers (no `finish`, $O(1)$ batching). -/
+@[specialize]
+private partial def stepArrayPureGo [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Val)
+    (tokens : @& Array Tok)
+    (idx : USize)
+    (states : Array UInt32)
+    (values : Array Val)
+    (cur : UInt32) : Except (ParseError Tok Err) (ParserState Val Unit) :=
+  if h : idx.toNat < tokens.size then
+    let tok := tokens.uget idx h
+    let (tid, tokVal) := classify tok
+    reduceLoop states values cur tok tid tokVal 1000000
+  else
+    .ok { states := states, values := values, extra := () }
+where
+  reduceLoop (states : Array UInt32) (values : Array Val) (cur : UInt32)
+      (tok : Tok) (tid : UInt32) (tokVal : Val) (fuel : UInt32) :
+      Except (ParseError Tok Err) (ParserState Val Unit) :=
+    if fuel == 0 then
+      .error (.internalError "reduction limit exceeded (possible cyclic grammar)")
+    else
+      let code := table.lookupActionCodeFast cur tid
+      if code > 0 then
+        let nextState := code.toUInt32 - 1
+        stepArrayPureGo table classify reduceFn tokens (idx + 1)
+          (states.push nextState) (values.push tokVal) nextState
+      else if code < -1 then
+        let ruleId := (-code).toUInt32 - 1
+        let rIdx := ruleId.toUSize
+        let len := table.ruleLenFast rIdx
+        let lhs := table.ruleLhsFast rIdx
+        if len > values.size || len + 1 > states.size then
+          .error (.internalError s!"stack underflow reducing rule {ruleId}")
+        else
+          let splitIdx := values.size - len
+          let val := reduceFn ruleId values splitIdx
+          let values' := updateValues values len splitIdx val
+          if len == 1 then
+            let topState := states[states.size - 2]!
+            let gotoCode := table.lookupGotoFast topState lhs
+            if gotoCode == 0 then
+              .error (.internalError s!"missing goto for state {topState}, non-terminal {lhs}")
+            else
+              let nextState := gotoCode - 1
+              let states' := states.set! (states.size - 1) nextState
+              reduceLoop states' values' nextState tok tid tokVal (fuel - 1)
+          else
+            let (statesPopped, topState) := popStates states len
+            let gotoCode := table.lookupGotoFast topState lhs
+            if gotoCode == 0 then
+              .error (.internalError s!"missing goto for state {topState}, non-terminal {lhs}")
+            else
+              let nextState := gotoCode - 1
+              reduceLoop (statesPopped.push nextState) values' nextState tok tid tokVal (fuel - 1)
+      else
+        .error (.syntaxError (some tok) (table.expectedTermNames cur.toNat))
+
+/-- Feed a batch/chunk of tokens into an existing push `ParserState` (pure-action fast path). -/
+@[inline]
+def stepArrayPure [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Val)
+    (p : ParserState Val Unit)
+    (tokens : @& Array Tok) : Except (ParseError Tok Err) (ParserState Val Unit) :=
+  let cur := p.states.back?.getD 0
+  stepArrayPureGo table classify reduceFn tokens 0 p.states p.values cur
+
+/-- Zero-buffer pull streaming loop (pure-action fast path + custom lexer error). -/
+@[specialize]
+private partial def parseStreamPureGo [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Val)
+    (nextToken : σ → StreamStep Tok σ LexErr)
+    (lexState : σ)
+    (states : Array UInt32)
+    (values : Array Val)
+    (cur : UInt32) : Except (Sum LexErr (ParseError Tok Err)) Val :=
+  match nextToken lexState with
+  | .error le => .error (.inl le)
+  | .eof =>
+    match finishPureLoop table reduceFn states values cur 1000000 with
+    | .ok res => .ok res
+    | .error pe => .error (.inr pe)
+  | .token tok nextLex =>
+    let (tid, tokVal) := classify tok
+    reduceLoop nextLex states values cur tok tid tokVal 1000000
+where
+  reduceLoop (nextLex : σ) (states : Array UInt32) (values : Array Val) (cur : UInt32)
+      (tok : Tok) (tid : UInt32) (tokVal : Val) (fuel : UInt32) :
+      Except (Sum LexErr (ParseError Tok Err)) Val :=
+    if fuel == 0 then
+      .error (.inr (.internalError "reduction limit exceeded (possible cyclic grammar)"))
+    else
+      let code := table.lookupActionCodeFast cur tid
+      if code > 0 then
+        let nextState := code.toUInt32 - 1
+        parseStreamPureGo table classify reduceFn nextToken nextLex
+          (states.push nextState) (values.push tokVal) nextState
+      else if code < -1 then
+        let ruleId := (-code).toUInt32 - 1
+        let rIdx := ruleId.toUSize
+        let len := table.ruleLenFast rIdx
+        let lhs := table.ruleLhsFast rIdx
+        if len > values.size || len + 1 > states.size then
+          .error (.inr (.internalError s!"stack underflow reducing rule {ruleId}"))
+        else
+          let splitIdx := values.size - len
+          let val := reduceFn ruleId values splitIdx
+          let values' := updateValues values len splitIdx val
+          if len == 1 then
+            let topState := states[states.size - 2]!
+            let gotoCode := table.lookupGotoFast topState lhs
+            if gotoCode == 0 then
+              .error (.inr (.internalError s!"missing goto for state {topState}, non-terminal {lhs}"))
+            else
+              let nextState := gotoCode - 1
+              let states' := states.set! (states.size - 1) nextState
+              reduceLoop nextLex states' values' nextState tok tid tokVal (fuel - 1)
+          else
+            let (statesPopped, topState) := popStates states len
+            let gotoCode := table.lookupGotoFast topState lhs
+            if gotoCode == 0 then
+              .error (.inr (.internalError s!"missing goto for state {topState}, non-terminal {lhs}"))
+            else
+              let nextState := gotoCode - 1
+              reduceLoop nextLex (statesPopped.push nextState) values' nextState tok tid tokVal (fuel - 1)
+      else
+        .error (.inr (.syntaxError (some tok) (table.expectedTermNames cur.toNat)))
+
+/-- Zero-buffer pull streaming driver (pure-action fast path + custom `LexErr`). -/
+@[inline]
+def parseStreamPure [Inhabited Val]
+    (table : ParseTable)
+    (classify : Tok → UInt32 × Val)
+    (reduceFn : UInt32 → @& Array Val → Nat → Val)
+    (nextToken : σ → StreamStep Tok σ LexErr)
+    (initLex : σ) : Except (Sum LexErr (ParseError Tok Err)) Val :=
+  let states : Array UInt32 := (Array.mkEmpty 32).push 0
+  let values : Array Val := Array.mkEmpty 32
+  parseStreamPureGo table classify reduceFn nextToken initLex states values 0
 
 /-! ### Simple programmatic API (`Array Val` args) -/
 

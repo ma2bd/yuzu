@@ -721,9 +721,14 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let extraFnId := mkIdent `Parser.extra
     let expectedId := mkIdent `Parser.expectedTokens
     let parseFnId := mkIdent `Parser.parse
+    let parseChunkId := mkIdent `Parser.parseArray
     let endOfInputId := mkIdent `Parser.endOfInput
     let parseListId := mkIdent `parseList
     let parseArrayId := mkIdent `parseArray
+    let parseStreamId := mkIdent `parseStream
+    let parseStreamWithId := mkIdent `parseStreamWith
+    let streamStateId := mkIdent `σ
+    let streamLexErrId := mkIdent `LexErr
 
     let svTyTerm ← applyNamedArgs svId namedArgs
     let parseErrTyTerm ← applyNamedArgs parseErrId errNamedArgs
@@ -799,6 +804,12 @@ def elabYuzuCmd : CommandElab := fun stx => do
           | Except.ok st' => Except.ok ⟨st'⟩
           | Except.error e => Except.error e))
       elabCommand (← `(command|
+        def $parseChunkId $implicitBinders* (p : $parserTyTerm) (tokens : @& Array $tokTyTerm) : Except $parseErrTyTerm $parserTyTerm :=
+          let ⟨st⟩ := p
+          match Yuzu.ParserState.stepArrayPure $tableId $classifyApp $reduceApp st tokens with
+          | Except.ok st' => Except.ok ⟨st'⟩
+          | Except.error e => Except.error e))
+      elabCommand (← `(command|
         def $endOfInputId $implicitBinders* (p : $parserTyTerm) : Except $parseErrTyTerm $startTyTerm :=
           let ⟨st⟩ := p
           match Yuzu.ParserState.finishPure $tableId $reduceApp st with
@@ -817,12 +828,41 @@ def elabYuzuCmd : CommandElab := fun stx => do
           | Except.ok ($qStartCtor res) => Except.ok res
           | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
           | Except.error e => Except.error e))
+      elabCommand (← `(command|
+        @[inline]
+        def $parseStreamWithId $binders* {$streamStateId $streamLexErrId : Type}
+            (nextToken : $streamStateId → Yuzu.StreamStep $tokTyTerm $streamStateId $streamLexErrId) (init : $streamStateId) :
+            Except (Sum $streamLexErrId $parseErrTyTerm) $startTyTerm :=
+          match Yuzu.ParserState.parseStreamPure $tableId $classifyApp $reduceApp nextToken init with
+          | Except.ok ($qStartCtor res) => Except.ok res
+          | Except.ok _ => Except.error (Sum.inr (Yuzu.ParseError.internalError "unexpected start value variant"))
+          | Except.error e => Except.error e))
+      elabCommand (← `(command|
+        @[inline]
+        def $parseStreamId $binders* {$streamStateId : Type}
+            (nextToken : $streamStateId → Option ($tokTyTerm × $streamStateId)) (init : $streamStateId) :
+            Except $parseErrTyTerm $startTyTerm :=
+          let step (s : $streamStateId) : Yuzu.StreamStep $tokTyTerm $streamStateId Empty :=
+            match nextToken s with
+            | some (t, s') => .token t s'
+            | none => .eof
+          match Yuzu.ParserState.parseStreamPure $tableId $classifyApp $reduceApp step init with
+          | Except.ok ($qStartCtor res) => Except.ok res
+          | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error (Sum.inl e) => nomatch e
+          | Except.error (Sum.inr e) => Except.error e))
     else
       elabCommand (← `(command|
         def $parseFnId $implicitBinders* (p : $parserTyTerm) (tok : $tokTyTerm) : Except $parseErrTyTerm $parserTyTerm :=
           let ⟨st⟩ := p
           let (tid, v) := $classifyApp tok
           match Yuzu.ParserState.stepSlice $tableId $reduceApp st tok tid v with
+          | Except.ok st' => Except.ok ⟨st'⟩
+          | Except.error e => Except.error e))
+      elabCommand (← `(command|
+        def $parseChunkId $implicitBinders* (p : $parserTyTerm) (tokens : @& Array $tokTyTerm) : Except $parseErrTyTerm $parserTyTerm :=
+          let ⟨st⟩ := p
+          match Yuzu.ParserState.stepArraySlice $tableId $classifyApp $reduceApp st tokens with
           | Except.ok st' => Except.ok ⟨st'⟩
           | Except.error e => Except.error e))
 
@@ -846,6 +886,29 @@ def elabYuzuCmd : CommandElab := fun stx => do
             | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          @[inline]
+          def $parseStreamWithId $binders* {$streamStateId $streamLexErrId : Type} (extra : $extraArgTyTerm)
+              (nextToken : $streamStateId → Yuzu.StreamStep $tokTyTerm $streamStateId $streamLexErrId) (init : $streamStateId) :
+              Except (Sum $streamLexErrId $parseErrTyTerm) ($startTyTerm × $extraArgTyTerm) :=
+            match Yuzu.ParserState.parseStreamSlice $tableId $classifyApp $reduceApp extra nextToken init with
+            | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+            | Except.ok (_, _) => Except.error (Sum.inr (Yuzu.ParseError.internalError "unexpected start value variant"))
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          @[inline]
+          def $parseStreamId $binders* {$streamStateId : Type} (extra : $extraArgTyTerm)
+              (nextToken : $streamStateId → Option ($tokTyTerm × $streamStateId)) (init : $streamStateId) :
+              Except $parseErrTyTerm ($startTyTerm × $extraArgTyTerm) :=
+            let step (s : $streamStateId) : Yuzu.StreamStep $tokTyTerm $streamStateId Empty :=
+              match nextToken s with
+              | some (t, s') => .token t s'
+              | none => .eof
+            match Yuzu.ParserState.parseStreamSlice $tableId $classifyApp $reduceApp extra step init with
+            | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error (Sum.inl e) => nomatch e
+            | Except.error (Sum.inr e) => Except.error e))
       else
         elabCommand (← `(command|
           def $endOfInputId $implicitBinders* (p : $parserTyTerm) : Except $parseErrTyTerm $startTyTerm :=
@@ -866,6 +929,29 @@ def elabYuzuCmd : CommandElab := fun stx => do
             | Except.ok ($qStartCtor res, _) => Except.ok res
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          @[inline]
+          def $parseStreamWithId $binders* {$streamStateId $streamLexErrId : Type}
+              (nextToken : $streamStateId → Yuzu.StreamStep $tokTyTerm $streamStateId $streamLexErrId) (init : $streamStateId) :
+              Except (Sum $streamLexErrId $parseErrTyTerm) $startTyTerm :=
+            match Yuzu.ParserState.parseStreamSlice $tableId $classifyApp $reduceApp () nextToken init with
+            | Except.ok ($qStartCtor res, _) => Except.ok res
+            | Except.ok (_, _) => Except.error (Sum.inr (Yuzu.ParseError.internalError "unexpected start value variant"))
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          @[inline]
+          def $parseStreamId $binders* {$streamStateId : Type}
+              (nextToken : $streamStateId → Option ($tokTyTerm × $streamStateId)) (init : $streamStateId) :
+              Except $parseErrTyTerm $startTyTerm :=
+            let step (s : $streamStateId) : Yuzu.StreamStep $tokTyTerm $streamStateId Empty :=
+              match nextToken s with
+              | some (t, s') => .token t s'
+              | none => .eof
+            match Yuzu.ParserState.parseStreamSlice $tableId $classifyApp $reduceApp () step init with
+            | Except.ok ($qStartCtor res, _) => Except.ok res
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error (Sum.inl e) => nomatch e
+            | Except.error (Sum.inr e) => Except.error e))
 
     elabCommand (← `(command| end $parserName))
   | _ => throwUnsupportedSyntax
