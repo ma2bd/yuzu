@@ -215,6 +215,77 @@ yuzu ExtGenParser (α : Type) where
     | Val(x) => [x]
     | vals(xs) Sep Val(x) => xs ++ [x]
 
+-- 12. `%nonassoc`, non-`Inhabited` `%error`, and optional `?` on terminals (`Semi?`, `Num?`)
+inductive StrictErr where
+  | negative (n : Int)
+  deriving Repr, BEq
+
+yuzu CmpOptParser where
+  %error StrictErr
+
+  token Num : Int
+  token Lt Semi
+
+  %nonassoc Lt
+
+  start stmt : Int × Bool
+    | expr(v) Semi?(s) => (v, s.isSome)
+
+  rule expr : Int
+    | Num(n) =>? if n < 0 then throw (.negative n) else pure n
+    | expr(a) Lt expr(b) => if a < b then 1 else 0
+
+-- 13. `%allow_conflicts` + `%algorithm lalr` (dangling-else resolved cleanly by shift)
+yuzu DanglingElseParser where
+  %algorithm lalr
+  %allow_conflicts
+
+  token If Then Else Stmt
+
+  start stmt : String
+    | Stmt => "S"
+    | If Then stmt(s) => s!"(if {s})"
+    | If Then stmt(s1) Else stmt(s2) => s!"(if {s1} else {s2})"
+
+-- 14. `%algorithm canonical` on LR(1)-non-LALR grammar + optional payload terminal (`Num?`)
+yuzu CanonicalOptParser where
+  %algorithm canonical
+
+  token A B C D E
+  token Num : Int
+
+  start s : String × Option Int
+    | A e C Num?(n) => ("aEc", n)
+    | A f D Num?(n) => ("aFd", n)
+    | B f C Num?(n) => ("bFc", n)
+    | B e D Num?(n) => ("bEd", n)
+
+  rule e : Unit
+    | E => ()
+
+  rule f : Unit
+    | E => ()
+
+-- 15. Shorthand `%extra_argument ByteArray` (default `extra` binder) + zero-copy `ByteSpan`
+abbrev ByteSpan := UInt64
+
+def ByteSpan.mk (lo len : Nat) : ByteSpan :=
+  (lo.toUInt64 <<< 32) ||| len.toUInt64
+
+def ByteSpan.decode (buf : ByteArray) (sp : ByteSpan) : String :=
+  let lo := (sp >>> 32).toNat
+  let len := (sp &&& 0xffffffff).toNat
+  String.fromUTF8! (buf.extract lo (lo + len))
+
+yuzu ZeroCopyKvParser where
+  %extra_argument ByteArray
+
+  token Word : ByteSpan
+  token Eq
+
+  start kv : String × String
+    | Word(k) Eq Word(v) => (ByteSpan.decode extra k, ByteSpan.decode extra v)
+
 def runElabTests : IO Unit := do
   -- CalcParser tests
   match CalcParser.parseList [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
@@ -357,6 +428,113 @@ def runElabTests : IO Unit := do
   match ExtGenParser.parseList Nat [ExtGenToken.Val 1, .Sep, .Val 2, .Sep, .Val 3] with
   | .ok [1, 2, 3] => pure ()
   | other => throw (IO.userError s!"ExtGenParser failed: {repr other}")
+
+  -- `%nonassoc`, non-`Inhabited` `%error`, and optional unit terminal (`Semi?`) tests
+  match CmpOptParser.parseArray #[.Num 1, .Lt, .Num 2, .Semi] with
+  | .ok (1, true) => pure ()
+  | other => throw (IO.userError s!"CmpOptParser 1 < 2; failed: {repr other}")
+
+  match CmpOptParser.parseList [.Num 5, .Lt, .Num 2] with
+  | .ok (0, false) => pure ()
+  | other => throw (IO.userError s!"CmpOptParser 5 < 2 failed: {repr other}")
+
+  -- Non-associative chaining `1 < 2 < 3` MUST be rejected with syntaxError
+  match CmpOptParser.parseList [.Num 1, .Lt, .Num 2, .Lt, .Num 3] with
+  | .error (.syntaxError (some .Lt) _) => pure ()
+  | other => throw (IO.userError s!"CmpOptParser 1 < 2 < 3 should fail: {repr other}")
+
+  -- Non-Inhabited custom error propagation
+  match CmpOptParser.parseList [.Num (-7)] with
+  | .error (.custom (.negative (-7))) => pure ()
+  | other => throw (IO.userError s!"CmpOptParser negative error failed: {repr other}")
+
+  -- `%allow_conflicts` + `%algorithm lalr` dangling-else: `Else` binds to inner `If`
+  match DanglingElseParser.parseList [.If, .Then, .If, .Then, .Stmt, .Else, .Stmt] with
+  | .ok "(if (if S else S))" => pure ()
+  | other => throw (IO.userError s!"DanglingElseParser failed: {repr other}")
+
+  -- `%algorithm canonical` + optional payload terminal (`Num?`)
+  match CanonicalOptParser.parseList [.B, .E, .C, .Num 99] with
+  | .ok ("bFc", some 99) => pure ()
+  | other => throw (IO.userError s!"CanonicalOptParser some failed: {repr other}")
+
+  match CanonicalOptParser.parseList [.A, .E, .C] with
+  | .ok ("aEc", none) => pure ()
+  | other => throw (IO.userError s!"CanonicalOptParser none failed: {repr other}")
+
+  -- Shorthand `%extra_argument ByteArray` (default `extra` binder) + zero-copy `ByteSpan`
+  let kvBuf := "hello=world".toUTF8
+  match ZeroCopyKvParser.parseArray kvBuf #[.Word (ByteSpan.mk 0 5), .Eq, .Word (ByteSpan.mk 6 5)] with
+  | .ok (("hello", "world"), _) => pure ()
+  | .ok (kv, _) => throw (IO.userError s!"ZeroCopyKvParser mismatch: {repr kv}")
+  | .error e => throw (IO.userError s!"ZeroCopyKvParser failed: {repr e}")
+
+  -- Exercise `parseArray`, `Parser.parseArray`, `Parser.expectedTokens`, `parseStream`, `parseStreamWith`
+  -- on the pure-action codegen branch (`isPureParser = true`)
+  match TokenClassParser.parseArray #[.DecInt 3, .Plus, .HexInt 4] with
+  | .ok 7 => pure ()
+  | other => throw (IO.userError s!"TokenClassParser.parseArray failed: {repr other}")
+
+  let mut tp := TokenClassParser.Parser.init
+  let initExp := tp.expectedTokens
+  if !initExp.contains "DecInt" || !initExp.contains "HexInt" then
+    throw (IO.userError s!"TokenClassParser.expectedTokens mismatch: {initExp}")
+  match tp.parseArray #[.DecInt 10, .Minus] with
+  | .ok tp' => tp := tp'
+  | .error e => throw (IO.userError s!"TokenClassParser chunk 1 failed: {repr e}")
+  match tp.parseArray #[.HexInt 3] with
+  | .ok tp' => tp := tp'
+  | .error e => throw (IO.userError s!"TokenClassParser chunk 2 failed: {repr e}")
+  match tp.endOfInput with
+  | .ok 7 => pure ()
+  | other => throw (IO.userError s!"TokenClassParser chunked endOfInput failed: {repr other}")
+
+  let pureStreamToks : Array TokenClassParser.Token := #[.DecInt 8, .Plus, .HexInt 12]
+  match TokenClassParser.parseStream (fun i =>
+      if h : i < pureStreamToks.size then some (pureStreamToks[i], i + 1) else none) 0 with
+  | .ok 20 => pure ()
+  | other => throw (IO.userError s!"TokenClassParser.parseStream failed: {repr other}")
+
+  match TokenClassParser.parseStreamWith (LexErr := String) (fun i =>
+      if h : i < pureStreamToks.size then .token pureStreamToks[i] (i + 1) else .eof) 0 with
+  | .ok 20 => pure ()
+  | other => throw (IO.userError s!"TokenClassParser.parseStreamWith failed: {repr other}")
+
+  -- Exercise `Parser.extra`, `Parser.parseArray`, `parseArray`, `parseStream`, `parseStreamWith`
+  -- on the `%extra_argument` codegen branch (`hasExtraArg = true`)
+  let callToks : Array CallParser.Token := #[.Ident sp0 "f", .LParen sp1, .IntLit sp1 5, .RParen sp2]
+  match CallParser.parseArray 10 callToks with
+  | .ok (_, 12) => pure ()
+  | other => throw (IO.userError s!"CallParser.parseArray failed: {repr other}")
+
+  let mut callP := CallParser.Parser.init 10
+  if callP.extra != 10 then
+    throw (IO.userError s!"CallParser.extra mismatch: {callP.extra}")
+  match callP.parseArray #[.Ident sp0 "f", .LParen sp1] with
+  | .ok p' => callP := p'
+  | .error e => throw (IO.userError s!"CallParser chunk 1 failed: {repr e}")
+  match callP.parseArray #[.IntLit sp1 5, .RParen sp2] with
+  | .ok p' => callP := p'
+  | .error e => throw (IO.userError s!"CallParser chunk 2 failed: {repr e}")
+  match callP.endOfInput with
+  | .ok (ast, 12) =>
+    if ast.args != [5] then
+      throw (IO.userError s!"CallParser chunked args mismatch: {repr ast}")
+  | other => throw (IO.userError s!"CallParser chunked endOfInput failed: {repr other}")
+
+  match CallParser.parseStream 0 (fun i =>
+      if h : i < callToks.size then some (callToks[i], i + 1) else none) 0 with
+  | .ok (ast, 2) =>
+    if ast.args != [5] then
+      throw (IO.userError s!"CallParser.parseStream mismatch: {repr ast}")
+  | other => throw (IO.userError s!"CallParser.parseStream failed: {repr other}")
+
+  match CallParser.parseStreamWith (LexErr := String) 0 (fun i =>
+      if h : i < callToks.size then .token callToks[i] (i + 1) else .eof) 0 with
+  | .ok (ast, 2) =>
+    if ast.args != [5] then
+      throw (IO.userError s!"CallParser.parseStreamWith mismatch: {repr ast}")
+  | other => throw (IO.userError s!"CallParser.parseStreamWith failed: {repr other}")
 
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1

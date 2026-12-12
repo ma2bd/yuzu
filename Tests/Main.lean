@@ -49,6 +49,9 @@ def testArithPrecAutomaton : IO Unit := do
   check (aut.unresolvedConflicts.isEmpty)
     s!"expected 0 unresolved conflicts, got {aut.unresolvedConflicts.size}"
   check (aut.conflicts.size > 0) "expected precedence-resolved conflicts to be recorded"
+  let dump := aut.formatDump
+  check ((dump.splitOn "State 0").length > 1) "formatDump missing State 0"
+  check ((dump.splitOn "goto expr").length > 1) "formatDump missing goto expr"
   IO.println s!"testArithPrecAutomaton: PASS ({aut.numStates} states, 0 unresolved conflicts)"
 
 def testPagerVsLalr : IO Unit := do

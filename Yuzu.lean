@@ -31,10 +31,11 @@ monadic `Except`/`StateT` actions, and formal verification kernel.
    - [Precedence and Associativity Rules](#precedence-and-associativity-rules)
    - [Special Directives](#special-directives)
 6. [Generic Parsers](#generic-parsers)
-7. [Error Handling and Diagnostics](#error-handling-and-diagnostics)
-8. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#algorithms-pager-lr1-lalr1-and-canonical-lr1)
-9. [Formal Verification (`Yuzu.Verify`)](#formal-verification-yuzuverify)
-10. [Programmatic API (Without Macros)](#programmatic-api-without-macros)
+7. [Streaming and Zero-Copy Byte Slices](#streaming-and-zero-copy-byte-slices)
+8. [Error Handling and Diagnostics](#error-handling-and-diagnostics)
+9. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#algorithms-pager-lr1-lalr1-and-canonical-lr1)
+10. [Formal Verification (`Yuzu.Verify`)](#formal-verification-yuzuverify)
+11. [Programmatic API (Without Macros)](#programmatic-api-without-macros)
 
 ---
 
@@ -425,6 +426,61 @@ Key properties of generic `yuzu` parsers:
   keep your exact binders, while methods on an existing `Parser` (`p.parse`,
   `p.endOfInput`, `p.expectedTokens`, `p.extra`) turn explicit type binders into implicit
   binders so `p.parse tok` and `p.endOfInput` infer type arguments automatically.
+
+---
+
+## Streaming and Zero-Copy Byte Slices
+
+For large inputs (multi-megabyte scripts, streaming sockets, or REPLs), `yuzu` supports
+two $O(1)$-memory streaming patterns that pair cleanly with zero-copy byte spans:
+
+### 1. Batched Push (`Parser.parseArray`) — Best Throughput & Push Control Flow
+Fill a small reusable chunk buffer (e.g. 256–1024 tokens, fitting in L1 cache) and push
+each chunk via `p ← p.parseArray chunk`, keeping full push control flow (`IO`, async,
+fallible lexers) while running `yuzu`'s tight tail-recursive shift/reduce loop:
+
+```lean
+def parseInChunks (chunks : Array (Array CalcParser.Token)) :
+    Except CalcParser.ParseError Int := do
+  let mut p := CalcParser.Parser.init
+  for chunk in chunks do
+    p ← p.parseArray chunk
+  p.endOfInput
+```
+
+### 2. Zero-Buffer Pull (`parseStream` / `parseStreamWith`)
+When your lexer is a pure step function, `parseStream` (infallible) or `parseStreamWith`
+(returning `Yuzu.StreamStep Token σ LexErr`) pulls tokens directly inside the LR loop
+with no intermediate `Array Token`:
+
+```lean
+-- Pull tokens directly from a lexer step function with custom `LexErr`:
+def runStream (next : Nat → Yuzu.StreamStep CalcParser.Token Nat String) :
+    Except (Sum String CalcParser.ParseError) Int :=
+  CalcParser.parseStreamWith next 0
+```
+
+### 3. Zero-Copy `ByteSpan` Tokens
+To avoid allocating `String` or `ByteArray` slices during lexing, pack `(offset, len)`
+into an unboxed `UInt64` and pass the input `ByteArray` once via `%extra_argument`:
+
+```lean
+abbrev ByteSpan := UInt64   -- (lo.toUInt64 <<< 32) ||| len.toUInt64
+
+yuzu ZeroCopyKvParser where
+  %extra_argument ByteArray   -- accessible as `extra` in actions
+
+  token Word : ByteSpan
+  token Eq
+
+  start kv : String × String
+    | Word(k) Eq Word(v) =>
+        let dec (sp : ByteSpan) :=
+          let lo := (sp >>> 32).toNat
+          let len := (sp &&& 0xffffffff).toNat
+          String.fromUTF8! (extra.extract lo (lo + len))
+        (dec k, dec v)
+```
 
 ---
 
