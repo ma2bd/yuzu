@@ -104,6 +104,23 @@ yuzu WildcardParser where
     | => 0
     | any_seq(n) Any => n + 1
 
+-- 6. `%token_class` test: both payload-bearing (`number`) and unit (`add_op` -> `Token`)
+yuzu TokenClassParser where
+  token DecInt : Int
+  token HexInt : Int
+  token Plus Minus
+
+  %token_class number DecInt HexInt
+  %token_class add_op Plus Minus
+
+  start expr : Int
+    | number(n) => n
+    | expr(a) add_op(op) number(b) =>
+        match op with
+        | .Plus => a + b
+        | .Minus => a - b
+        | _ => 0
+
 def runElabTests : IO Unit := do
   -- CalcParser tests
   match CalcParser.parseList [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
@@ -170,6 +187,11 @@ def runElabTests : IO Unit := do
   match WildcardParser.parseList [.Skip, .Word "hello", .Num 42, .Skip, .Word "world", .End] with
   | .ok 4 => pure ()
   | other => throw (IO.userError s!"WildcardParser failed: {repr other}")
+
+  -- TokenClassParser tests: `number` groups DecInt/HexInt, `add_op` groups Plus/Minus as `Token`
+  match TokenClassParser.parseList [.DecInt 10, .Plus, .HexInt 16, .Minus, .DecInt 6] with
+  | .ok 20 => pure ()
+  | other => throw (IO.userError s!"TokenClassParser failed: {repr other}")
 
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1

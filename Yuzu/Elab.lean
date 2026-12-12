@@ -90,6 +90,7 @@ syntax "%right " (colGt ident)+ : yuzu_decl
 syntax "%nonassoc " (colGt ident)+ : yuzu_decl
 syntax "%fallback " ident (colGt ident)+ : yuzu_decl
 syntax "%wildcard " ident : yuzu_decl
+syntax "%token_class " ident (colGt ident)+ : yuzu_decl
 syntax ident ident " : " term (colGt yuzu_alt)* : yuzu_decl
 syntax ident (colGt ident)+ : yuzu_decl
 
@@ -234,6 +235,7 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let mut precDecls : Array (Assoc × List String) := #[]
     let mut fallbackDecls : Array (Ident × Array Ident) := #[]
     let mut wildcardDecl : Option Ident := none
+    let mut tokenClassDecls : Array (Ident × Array Ident) := #[]
     let mut startName : Option String := none
 
     -- 1. Parse all declarations inside `where`
@@ -269,6 +271,8 @@ def elabYuzuCmd : CommandElab := fun stx => do
         if wildcardDecl.isSome then
           throwErrorAt wId "multiple `%wildcard` directives declared"
         wildcardDecl := some wId
+      | `(yuzu_decl| %token_class $clsId:ident $members:ident*) =>
+        tokenClassDecls := tokenClassDecls.push (clsId, members)
       | `(yuzu_decl| $kw:ident $id:ident : $ty:term $alts:yuzu_alt*) =>
         match kw.getId.toString with
         | "token" =>
@@ -312,6 +316,56 @@ def elabYuzuCmd : CommandElab := fun stx => do
           tokenDecls := tokenDecls.push td
           tokenMap := tokenMap.insert name td
       | _ => throwErrorAt d "unrecognized yuzu declaration"
+
+    -- Desugar `%token_class cls Tok1 Tok2 ...` into a non-terminal and unit passthrough rules
+    let tokTypeIdent := mkIdent `Token
+    for (clsId, memberIds) in tokenClassDecls do
+      let clsName := clsId.getId.toString
+      if tokenMap.contains clsName || nonTermMap.contains clsName then
+        throwErrorAt clsId s!"%token_class '{clsName}' collides with an existing symbol"
+      if memberIds.isEmpty then
+        throwErrorAt clsId s!"%token_class '{clsName}' must list at least one token"
+      let firstName := memberIds[0]!.getId.toString
+      let some firstTok := tokenMap[firstName]?
+        | throwErrorAt memberIds[0]! s!"%token_class member '{firstName}' is not a declared token"
+      let allUnit := extraTokTy.isNone && firstTok.payloadTy.isNone
+      let clsTy ←
+        if allUnit then
+          `($tokTypeIdent)
+        else
+          termSymValType extraTokTy firstTok.payloadTy
+      let ntd : ParsedNonTermDecl := { name := clsName, stx := clsId, ty := clsTy, isStart := false }
+      nonTermDecls := nonTermDecls.push ntd
+      nonTermMap := nonTermMap.insert clsName ntd
+      for mId in memberIds do
+        let mName := mId.getId.toString
+        let some mTok := tokenMap[mName]?
+          | throwErrorAt mId s!"%token_class member '{mName}' is not a declared token"
+        let mIsUnit := extraTokTy.isNone && mTok.payloadTy.isNone
+        if mIsUnit != allUnit then
+          throwErrorAt mId s!"%token_class '{clsName}' cannot mix unit tokens and payload-bearing tokens"
+        if allUnit then
+          let qTokCtor := qualTokenCtor mName
+          let body ← `($qTokCtor)
+          rules := rules.push {
+            stx := mId
+            lhs := clsName
+            rhs := #[{ symName := mName, symStx := mId, binding := .none }]
+            precOverride := none
+            actionKind := .pure
+            actionTerm := body
+          }
+        else
+          let vId := mkIdentFrom mId `__tc_val
+          let body : Term := vId
+          rules := rules.push {
+            stx := mId
+            lhs := clsName
+            rhs := #[{ symName := mName, symStx := mId, binding := .single vId }]
+            precOverride := none
+            actionKind := .pure
+            actionTerm := body
+          }
 
     -- 2. Build normalized `Yuzu.Grammar`
     let mut gb := GrammarBuilder.empty
