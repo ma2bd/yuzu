@@ -144,6 +144,57 @@ def expectedTermIds (t : ParseTable) (state : Nat) : Array Nat :=
 def expectedTermNames (t : ParseTable) (state : Nat) : Array String :=
   (t.expectedTermIds state).map fun tid => t.termNames.getD tid s!"<term:{tid}>"
 
+private def encodeNatArray (arr : Array Nat) : String :=
+  ",".intercalate (arr.toList.map toString)
+
+private def encodeInt32Array (arr : Array Int32) : String :=
+  ",".intercalate (arr.toList.map fun x => toString x.toInt)
+
+private def decodeNatArray (s : String) : Array Nat :=
+  if s.isEmpty then #[]
+  else (s.splitOn ",").foldl (init := #[]) fun acc tok =>
+    acc.push (tok.toNat?.getD 0)
+
+private def decodeInt32Array (s : String) : Array Int32 :=
+  if s.isEmpty then #[]
+  else (s.splitOn ",").foldl (init := #[]) fun acc tok =>
+    acc.push ((tok.toInt?.getD 0).toInt32)
+
+/-- Serialize numeric tables into a compact ASCII string for fast Lean elaboration. -/
+def encodeCompact (t : ParseTable) : String :=
+  let parts := [
+    toString t.numStates,
+    toString t.numTerms,
+    toString t.numNonTerms,
+    encodeNatArray t.ruleLhs,
+    encodeNatArray t.ruleLen,
+    encodeNatArray t.actionRowStart,
+    encodeNatArray t.actionTerm,
+    encodeInt32Array t.actionCode,
+    encodeNatArray t.gotoRowStart,
+    encodeNatArray t.gotoNonTerm,
+    encodeNatArray t.gotoState
+  ]
+  "|".intercalate parts
+
+/-- Reconstruct a `ParseTable` from `termNames` and an `encodeCompact` string. -/
+def decodeCompact (termNames : Array String) (encoded : String) : ParseTable :=
+  match encoded.splitOn "|" with
+  | [ns, nt, nn, rLhs, rLen, aRow, aTerm, aCode, gRow, gNt, gSt] =>
+    { numStates := ns.toNat?.getD 0
+      numTerms := nt.toNat?.getD 0
+      numNonTerms := nn.toNat?.getD 0
+      termNames := termNames
+      ruleLhs := decodeNatArray rLhs
+      ruleLen := decodeNatArray rLen
+      actionRowStart := decodeNatArray aRow
+      actionTerm := decodeNatArray aTerm
+      actionCode := decodeInt32Array aCode
+      gotoRowStart := decodeNatArray gRow
+      gotoNonTerm := decodeNatArray gNt
+      gotoState := decodeNatArray gSt }
+  | _ => default
+
 end ParseTable
 
 end Yuzu

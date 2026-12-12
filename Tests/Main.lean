@@ -1,4 +1,5 @@
 import Yuzu
+import Tests.ElabTests
 
 open Yuzu
 
@@ -192,4 +193,5 @@ def main : IO Unit := do
   testDanglingElse
   testNonAssoc
   testRuntimeArith
+  Tests.ElabTests.runElabTests
   IO.println "All tests passed!"

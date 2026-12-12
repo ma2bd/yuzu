@@ -6,6 +6,9 @@ defaultTargets = ["Yuzu"]
 name = "Yuzu"
 precompileModules = true
 
+[[lean_lib]]
+name = "Tests"
+
 [[lean_exe]]
 name = "yuzu_tests"
 root = "Tests.Main"

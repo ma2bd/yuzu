@@ -1,0 +1,577 @@
+import Lean
+import Yuzu.Grammar
+import Yuzu.LR
+import Yuzu.Table
+import Yuzu.Runtime
+
+open Lean Elab Command Parser
+
+namespace Yuzu.Elab
+
+/-- Arrow kind for a grammar rule's semantic action:
+- `=>`  : pure expression of type `α`
+- `=>?` : fallible expression of type `Except Err α`
+- `=>!` : stateful + fallible expression of type `StateT Extra (Except Err) α`
+-/
+inductive ActionKind where
+  | pure
+  | fallible
+  | stateful
+  deriving BEq, Repr, Inhabited
+
+/-- Binding on a single RHS symbol in a rule. -/
+inductive RhsBinding where
+  | none
+  | single (pat : Term)
+  | pair (first : Term) (second : Term)
+  deriving Inhabited
+
+structure ParsedRhsItem where
+  symName : String
+  symStx : Syntax
+  binding : RhsBinding
+  deriving Inhabited
+
+structure ParsedRule where
+  stx : Syntax
+  lhs : String
+  rhs : Array ParsedRhsItem
+  precOverride : Option String
+  actionKind : ActionKind
+  actionTerm : Term
+  deriving Inhabited
+
+structure ParsedTokenDecl where
+  name : String
+  stx : Syntax
+  payloadTy : Option Term
+
+structure ParsedNonTermDecl where
+  name : String
+  stx : Syntax
+  ty : Term
+  isStart : Bool
+
+declare_syntax_cat yuzu_binder
+declare_syntax_cat yuzu_rhs_item
+declare_syntax_cat yuzu_arrow
+declare_syntax_cat yuzu_alt
+declare_syntax_cat yuzu_decl
+
+syntax ident : yuzu_binder
+syntax "_" : yuzu_binder
+
+syntax ident "(" yuzu_binder "," yuzu_binder ")" : yuzu_rhs_item
+syntax ident "(" yuzu_binder ")" : yuzu_rhs_item
+syntax ident : yuzu_rhs_item
+
+syntax "=>" : yuzu_arrow
+syntax "=>?" : yuzu_arrow
+syntax "=>!" : yuzu_arrow
+
+syntax "| " yuzu_rhs_item* ("[" ident "]")? yuzu_arrow withPosition(term) : yuzu_alt
+
+syntax "%error " term : yuzu_decl
+syntax "%extra_token " term : yuzu_decl
+syntax "%extra_argument " ident " : " term : yuzu_decl
+syntax "%extra_argument " term : yuzu_decl
+syntax "%algorithm " ident : yuzu_decl
+syntax "%allow_conflicts" : yuzu_decl
+syntax "%left " ident+ : yuzu_decl
+syntax "%right " ident+ : yuzu_decl
+syntax "%nonassoc " ident+ : yuzu_decl
+syntax "token " ident " : " term : yuzu_decl
+syntax "token " ident+ : yuzu_decl
+syntax "start " ident " : " term (colGt yuzu_alt)* : yuzu_decl
+syntax "rule " ident " : " term (colGt yuzu_alt)* : yuzu_decl
+
+syntax (name := yuzuCmd) "yuzu " ident " where" many1Indent(yuzu_decl) : command
+
+private def parseBinder (stx : Syntax) : CommandElabM Term := do
+  match stx with
+  | `(yuzu_binder| $id:ident) => return id
+  | `(yuzu_binder| _) => `(_)
+  | _ => throwErrorAt stx "invalid yuzu binder"
+
+private def parseRhsItem (stx : Syntax) : CommandElabM ParsedRhsItem := do
+  match stx with
+  | `(yuzu_rhs_item| $sym:ident ( $a:yuzu_binder , $b:yuzu_binder )) =>
+    return { symName := sym.getId.toString, symStx := sym, binding := .pair (← parseBinder a) (← parseBinder b) }
+  | `(yuzu_rhs_item| $sym:ident ( $a:yuzu_binder )) =>
+    return { symName := sym.getId.toString, symStx := sym, binding := .single (← parseBinder a) }
+  | `(yuzu_rhs_item| $sym:ident) =>
+    return { symName := sym.getId.toString, symStx := sym, binding := .none }
+  | _ => throwErrorAt stx "invalid yuzu RHS item"
+
+private def parseArrow (stx : Syntax) : CommandElabM ActionKind := do
+  match stx with
+  | `(yuzu_arrow| =>) => return .pure
+  | `(yuzu_arrow| =>?) => return .fallible
+  | `(yuzu_arrow| =>!) => return .stateful
+  | _ => throwErrorAt stx "invalid yuzu action arrow"
+
+private def parseAlt (lhs : String) (stx : Syntax) : CommandElabM ParsedRule := do
+  match stx with
+  | `(yuzu_alt| | $items:yuzu_rhs_item* $[ [ $prec:ident ] ]? $arrow:yuzu_arrow $body:term) =>
+    let parsedItems ← items.mapM parseRhsItem
+    let kind ← parseArrow arrow
+    let precStr := prec.map fun id => id.getId.toString
+    return {
+      stx := stx
+      lhs := lhs
+      rhs := parsedItems
+      precOverride := precStr
+      actionKind := kind
+      actionTerm := body
+    }
+  | _ => throwErrorAt stx "invalid yuzu production alternative"
+
+/-- Helper to build a `SymVal` constructor name for a terminal or non-terminal ID. -/
+private def symValTermCtor (tid : Nat) : Name :=
+  Name.mkSimple s!"t_{tid}"
+
+private def symValNonTermCtor (nid : Nat) : Name :=
+  Name.mkSimple s!"nt_{nid}"
+
+private def qualSymValCtor (ctorName : Name) : Ident :=
+  mkIdent (`SymVal ++ ctorName)
+
+private def qualTokenCtor (name : String) : Ident :=
+  mkIdent (`Token ++ Name.mkSimple name)
+
+/-- Build a Lean syntax term representing the `SymVal` payload type of a terminal. -/
+private def termSymValType (extraTokTy : Option Term) (payloadTy : Option Term) : CommandElabM Term := do
+  match extraTokTy, payloadTy with
+  | none, none => `(Unit)
+  | none, some pt => pure pt
+  | some et, none => pure et
+  | some et, some pt => `($et × $pt)
+
+/-- Wrap `body` with a match unpacking `args[idx]!` for one bound RHS symbol. -/
+private def wrapBinding
+    (argsIdent : Ident)
+    (idx : Nat)
+    (ctorName : Name)
+    (binding : RhsBinding)
+    (hasPairPayload : Bool)
+    (body : Term) : CommandElabM Term := do
+  let idxLit := Syntax.mkNumLit (toString idx)
+  let qCtor := qualSymValCtor ctorName
+  match binding with
+  | .none => pure body
+  | .single id =>
+    `(match ($argsIdent)[$idxLit]! with
+      | $qCtor $id => $body
+      | _ => Except.error (Sum.inl "yuzu internal error: stack symbol type mismatch"))
+  | .pair a b =>
+    if !hasPairPayload then
+      throwErrorAt a "two-argument binding `sym(a, b)` requires `%extra_token` and a token payload type"
+    `(match ($argsIdent)[$idxLit]! with
+      | $qCtor ($a, $b) => $body
+      | _ => Except.error (Sum.inl "yuzu internal error: stack symbol type mismatch"))
+
+@[command_elab yuzuCmd]
+def elabYuzuCmd : CommandElab := fun stx => do
+  match stx with
+  | `(yuzuCmd| yuzu $parserName:ident where $decls:yuzu_decl*) =>
+    let mut errTy : Option Term := none
+    let mut extraTokTy : Option Term := none
+    let mut extraArgTy : Option Term := none
+    let mut extraArgBinder : Option Ident := none
+    let mut algorithm : LRAlgorithm := .pagerLR1
+    let mut allowConflicts : Bool := false
+
+    let mut tokenDecls : Array ParsedTokenDecl := #[]
+    let mut tokenMap : Std.HashMap String ParsedTokenDecl := {}
+    let mut nonTermDecls : Array ParsedNonTermDecl := #[]
+    let mut nonTermMap : Std.HashMap String ParsedNonTermDecl := {}
+    let mut rules : Array ParsedRule := #[]
+    let mut precDecls : Array (Assoc × List String) := #[]
+    let mut startName : Option String := none
+
+    -- 1. Parse all declarations inside `where`
+    for d in decls do
+      match d with
+      | `(yuzu_decl| %error $ty:term) =>
+        errTy := some ty
+      | `(yuzu_decl| %extra_token $ty:term) =>
+        extraTokTy := some ty
+      | `(yuzu_decl| %extra_argument $binder:ident : $ty:term) =>
+        extraArgBinder := some binder
+        extraArgTy := some ty
+      | `(yuzu_decl| %extra_argument $ty:term) =>
+        extraArgBinder := some (mkIdentFrom ty `extra)
+        extraArgTy := some ty
+      | `(yuzu_decl| %algorithm $algId:ident) =>
+        match algId.getId.toString with
+        | "pager" => algorithm := .pagerLR1
+        | "lalr" => algorithm := .lalr1
+        | "canonical" => algorithm := .canonicalLR1
+        | other => throwErrorAt algId s!"unknown %algorithm '{other}'; expected 'pager', 'lalr', or 'canonical'"
+      | `(yuzu_decl| %allow_conflicts) =>
+        allowConflicts := true
+      | `(yuzu_decl| %left $ids:ident*) =>
+        precDecls := precDecls.push (.left, ids.toList.map (·.getId.toString))
+      | `(yuzu_decl| %right $ids:ident*) =>
+        precDecls := precDecls.push (.right, ids.toList.map (·.getId.toString))
+      | `(yuzu_decl| %nonassoc $ids:ident*) =>
+        precDecls := precDecls.push (.nonassoc, ids.toList.map (·.getId.toString))
+      | `(yuzu_decl| token $id:ident : $ty:term) =>
+        let name := id.getId.toString
+        if tokenMap.contains name then
+          throwErrorAt id s!"duplicate token declaration '{name}'"
+        let td : ParsedTokenDecl := { name, stx := id, payloadTy := some ty }
+        tokenDecls := tokenDecls.push td
+        tokenMap := tokenMap.insert name td
+      | `(yuzu_decl| token $ids:ident*) =>
+        for id in ids do
+          let name := id.getId.toString
+          if tokenMap.contains name then
+            throwErrorAt id s!"duplicate token declaration '{name}'"
+          let td : ParsedTokenDecl := { name, stx := id, payloadTy := none }
+          tokenDecls := tokenDecls.push td
+          tokenMap := tokenMap.insert name td
+      | `(yuzu_decl| start $id:ident : $ty:term $alts:yuzu_alt*) =>
+        let name := id.getId.toString
+        if startName.isSome then
+          throwErrorAt id "multiple `start` non-terminals declared"
+        startName := some name
+        if !nonTermMap.contains name then
+          let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := true }
+          nonTermDecls := nonTermDecls.push ntd
+          nonTermMap := nonTermMap.insert name ntd
+        for alt in alts do
+          rules := rules.push (← parseAlt name alt)
+      | `(yuzu_decl| rule $id:ident : $ty:term $alts:yuzu_alt*) =>
+        let name := id.getId.toString
+        if !nonTermMap.contains name then
+          let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := false }
+          nonTermDecls := nonTermDecls.push ntd
+          nonTermMap := nonTermMap.insert name ntd
+        for alt in alts do
+          rules := rules.push (← parseAlt name alt)
+      | _ => throwErrorAt d "unrecognized yuzu declaration"
+
+    -- 2. Build normalized `Yuzu.Grammar`
+    let mut gb := GrammarBuilder.empty
+    for td in tokenDecls do
+      gb := gb.addTerminal td.name
+    for ntd in nonTermDecls do
+      gb := gb.addNonTerminal ntd.name
+    if let some sName := startName then
+      gb := gb.setStart sName
+    for (assoc, names) in precDecls do
+      gb := gb.addPrec assoc names
+    for i in [:rules.size] do
+      let pr := rules[i]!
+      let rhsNames := pr.rhs.toList.map (·.symName)
+      gb := gb.addRule pr.lhs rhsNames (precOverride := pr.precOverride) (userIdx := some i)
+
+    let grammar ←
+      match gb.build with
+      | .ok g => pure g
+      | .error msg => throwErrorAt stx s!"yuzu grammar error: {msg}"
+
+    -- 3. Construct LR(1) automaton and report unresolved conflicts at rule spans
+    let automaton := buildAutomaton grammar algorithm
+    if !allowConflicts then
+      for c in automaton.unresolvedConflicts do
+        let msg := automaton.formatConflict c
+        let diagStx :=
+          match c.kind with
+          | .shiftReduce _ rId =>
+            match grammar.rules[rId]?.bind (·.userIdx) with
+            | some uIdx => rules[uIdx]!.stx
+            | none => stx
+          | .reduceReduce r1 _ =>
+            match grammar.rules[r1]?.bind (·.userIdx) with
+            | some uIdx => rules[uIdx]!.stx
+            | none => stx
+        logWarningAt diagStx msg
+
+    let table := ParseTable.fromAutomaton automaton
+    let encodedTable := table.encodeCompact
+
+    -- Build lookup maps from grammar symbol names -> IDs
+    let mut termIdOf : Std.HashMap String Nat := {}
+    for i in [:grammar.termNames.size] do
+      termIdOf := termIdOf.insert grammar.termNames[i]! i
+    let mut nonTermIdOf : Std.HashMap String Nat := {}
+    for i in [:grammar.nonTermNames.size] do
+      nonTermIdOf := nonTermIdOf.insert grammar.nonTermNames[i]! i
+
+    let errTyTerm ← match errTy with
+      | some t => pure t
+      | none => `(Unit)
+    let hasExtraArg := extraArgTy.isSome
+    let extraArgTyTerm ← match extraArgTy with
+      | some t => pure t
+      | none => `(Unit)
+    let extraArgId := extraArgBinder.getD (mkIdentFrom stx `extra)
+
+    let startNtName := grammar.nonTermName grammar.startNonTerm
+    let some startNtDecl := nonTermMap[startNtName]?
+      | throwErrorAt stx s!"internal error: missing start non-terminal '{startNtName}'"
+    let startTyTerm := startNtDecl.ty
+
+    -- 4. Emit `inductive Token`
+    let mut tokenCtors : Array (TSyntax ``Lean.Parser.Command.ctor) := #[]
+    for td in tokenDecls do
+      let cname := mkIdent (Name.mkSimple td.name)
+      let ctor ← match extraTokTy, td.payloadTy with
+        | none, none => `(Lean.Parser.Command.ctor| | $cname:ident)
+        | none, some pt => `(Lean.Parser.Command.ctor| | $cname:ident (val : $pt))
+        | some et, none => `(Lean.Parser.Command.ctor| | $cname:ident (extra : $et))
+        | some et, some pt => `(Lean.Parser.Command.ctor| | $cname:ident (extra : $et) (val : $pt))
+      tokenCtors := tokenCtors.push ctor
+
+    -- 5. Emit `private inductive SymVal`
+    -- One constructor per terminal (1..<numTerms) and per non-terminal (1..<numNonTerms),
+    -- including expanded `X?` optional non-terminals!
+    let mut symValCtors : Array (TSyntax ``Lean.Parser.Command.ctor) := #[]
+    symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | empty))
+
+    for tid in [1:grammar.numTerms] do
+      let tName := grammar.termNames[tid]!
+      let pt := tokenMap[tName]?.bind (·.payloadTy)
+      let valTy ← termSymValType extraTokTy pt
+      let cname := mkIdent (symValTermCtor tid)
+      symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $valTy)))
+
+    -- Map from optional helper nonTermId -> (baseCtorName, baseIsPair)
+    let mut optHelperInfo : Std.HashMap Nat (Name × Nat) := {}
+
+    for nid in [1:grammar.numNonTerms] do
+      let nName := grammar.nonTermNames[nid]!
+      let cname := mkIdent (symValNonTermCtor nid)
+      if let some ntd := nonTermMap[nName]? then
+        let ntTy := ntd.ty
+        symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $ntTy)))
+      else if nName.endsWith "?" && nName.length > 1 then
+        let baseName := (nName.dropEnd 1).toString
+        let (baseTy, baseCtor) ←
+          if let some baseNid := nonTermIdOf[baseName]? then
+            match nonTermMap[baseName]? with
+            | some baseNtd => pure (baseNtd.ty, symValNonTermCtor baseNid)
+            | none => throwErrorAt stx s!"cannot infer type of optional symbol '{nName}'"
+          else if let some baseTid := termIdOf[baseName]? then
+            let pt := tokenMap[baseName]?.bind (·.payloadTy)
+            pure (← termSymValType extraTokTy pt, symValTermCtor baseTid)
+          else
+            throwErrorAt stx s!"unknown base symbol '{baseName}' in optional '{nName}'"
+        optHelperInfo := optHelperInfo.insert nid (baseCtor, nid)
+        symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : Option $baseTy)))
+      else
+        throwErrorAt stx s!"internal error: non-terminal '{nName}' has no type declaration"
+
+    -- 6. Emit `classifyToken`
+    let mut classifyAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for td in tokenDecls do
+      let some tid := termIdOf[td.name]?
+        | throwErrorAt td.stx s!"internal error: unknown terminal '{td.name}'"
+      let qTokCtor := qualTokenCtor td.name
+      let tidLit := Syntax.mkNumLit (toString tid)
+      let qSvCtor := qualSymValCtor (symValTermCtor tid)
+      let alt ← match extraTokTy, td.payloadTy with
+        | none, none =>
+          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qSvCtor ()))
+        | none, some _ =>
+          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor v => ($tidLit, $qSvCtor v))
+        | some _, none =>
+          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e => ($tidLit, $qSvCtor e))
+        | some _, some _ =>
+          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e v => ($tidLit, $qSvCtor (e, v)))
+      classifyAlts := classifyAlts.push alt
+
+    -- 7. Emit `reduceAction`
+    let argsIdent := mkIdent `args
+    let mut reduceAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for r in grammar.rules do
+      if r.id == 0 then
+        continue
+      let rIdLit := Syntax.mkNumLit (toString r.id)
+      let qLhsCtor := qualSymValCtor (symValNonTermCtor r.lhs)
+      match r.userIdx with
+      | some uIdx =>
+        let pr := rules[uIdx]!
+        let some lhsDecl := nonTermMap[pr.lhs]?
+          | throwErrorAt pr.stx s!"internal error: missing LHS '{pr.lhs}'"
+        let lhsTy := lhsDecl.ty
+        let body := pr.actionTerm
+        let mut expr ← match pr.actionKind with
+          | .pure =>
+            `(let __yuzu_res : $lhsTy := $body; Except.ok ($qLhsCtor __yuzu_res, $extraArgId))
+          | .fallible =>
+            `(match ($body : Except $errTyTerm $lhsTy) with
+              | Except.ok __yuzu_res => Except.ok ($qLhsCtor __yuzu_res, $extraArgId)
+              | Except.error __yuzu_err => Except.error (Sum.inr __yuzu_err))
+          | .stateful =>
+            `(match StateT.run ($body : StateT $extraArgTyTerm (Except $errTyTerm) $lhsTy) $extraArgId with
+              | Except.ok (__yuzu_res, __yuzu_extra') => Except.ok ($qLhsCtor __yuzu_res, __yuzu_extra')
+              | Except.error __yuzu_err => Except.error (Sum.inr __yuzu_err))
+
+        -- Wrap with RHS argument matchers from right to left
+        for revIdx in [:pr.rhs.size] do
+          let idx := pr.rhs.size - 1 - revIdx
+          let item := pr.rhs[idx]!
+          match r.rhs[idx]! with
+          | .term tid =>
+            let hasPair := extraTokTy.isSome && (tokenMap[item.symName]?.bind (·.payloadTy)).isSome
+            expr ← wrapBinding argsIdent idx (symValTermCtor tid) item.binding hasPair expr
+          | .nonTerm nid =>
+            expr ← wrapBinding argsIdent idx (symValNonTermCtor nid) item.binding false expr
+
+        let alt ← `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $expr)
+        reduceAlts := reduceAlts.push alt
+      | none =>
+        -- Auto-expanded optional helper rule (`X? ::= ε` or `X? ::= X`)
+        if let some (baseCtor, _) := optHelperInfo[r.lhs]? then
+          if r.rhs.isEmpty then
+            let alt ← `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Except.ok ($qLhsCtor none, $extraArgId))
+            reduceAlts := reduceAlts.push alt
+          else
+            let qBaseCtor := qualSymValCtor baseCtor
+            let alt ← `(Lean.Parser.Term.matchAltExpr|
+              | $rIdLit =>
+                match ($argsIdent)[0]! with
+                | $qBaseCtor v => Except.ok ($qLhsCtor (some v), $extraArgId)
+                | _ => Except.error (Sum.inl "yuzu internal error: optional symbol type mismatch"))
+            reduceAlts := reduceAlts.push alt
+
+    -- Catch-all branch for `reduceAction`
+    reduceAlts := reduceAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => Except.error (Sum.inl "yuzu internal error: invalid rule id")))
+
+    -- Build `termNames` literal array
+    let termNameLits : Array Term := grammar.termNames.map fun s => Syntax.mkStrLit s
+    let encodedLit : Term := Syntax.mkStrLit encodedTable
+    let qStartCtor := qualSymValCtor (symValNonTermCtor grammar.startNonTerm)
+
+    -- 8. Elaborate generated namespace & definitions (unhygienic user-facing names via mkIdent)
+    let tokId := mkIdent `Token
+    let svId := mkIdent `SymVal
+    let tableId := mkIdent `table
+    let classifyId := mkIdent `classifyToken
+    let reduceId := mkIdent `reduceAction
+    let parseErrId := mkIdent `ParseError
+    let liftErrId := mkIdent `liftParseError
+    let parserId := mkIdent `Parser
+    let initId := mkIdent `Parser.init
+    let extraFnId := mkIdent `Parser.extra
+    let expectedId := mkIdent `Parser.expectedTokens
+    let parseFnId := mkIdent `Parser.parse
+    let endOfInputId := mkIdent `Parser.endOfInput
+    let parseListId := mkIdent `parseList
+    let parseArrayId := mkIdent `parseArray
+
+    elabCommand (← `(command| namespace $parserName))
+
+    elabCommand (← `(command|
+      inductive $tokId where
+        $tokenCtors*
+      deriving Repr, BEq))
+
+    elabCommand (← `(command|
+      private inductive $svId where
+        $symValCtors*
+      deriving Inhabited))
+
+    elabCommand (← `(command|
+      def $tableId : Yuzu.ParseTable :=
+        Yuzu.ParseTable.decodeCompact #[$termNameLits,*] $encodedLit))
+
+    elabCommand (← `(command|
+      private def $classifyId (tok : $tokId) : Nat × $svId :=
+        match tok with
+        $classifyAlts:matchAlt*))
+
+    elabCommand (← `(command|
+      private def $reduceId (ruleId : Nat) ($argsIdent : Array $svId) ($extraArgId : $extraArgTyTerm) :
+          Except (Sum String $errTyTerm) ($svId × $extraArgTyTerm) :=
+        match ruleId with
+        $reduceAlts:matchAlt*))
+
+    elabCommand (← `(command|
+      abbrev $parseErrId := Yuzu.ParseError $tokId $errTyTerm))
+
+    elabCommand (← `(command|
+      private def $liftErrId : Yuzu.ParseError $tokId (Sum String $errTyTerm) → $parseErrId
+        | .syntaxError u e => .syntaxError u e
+        | .custom (.inl msg) => .internalError msg
+        | .custom (.inr err) => .custom err
+        | .internalError msg => .internalError msg))
+
+    elabCommand (← `(command|
+      structure $parserId where
+        private state : Yuzu.ParserState $svId $extraArgTyTerm))
+
+    if hasExtraArg then
+      elabCommand (← `(command|
+        def $initId (extra : $extraArgTyTerm) : $parserId :=
+          ⟨Yuzu.ParserState.init extra⟩))
+      elabCommand (← `(command|
+        def $extraFnId (p : $parserId) : $extraArgTyTerm :=
+          let ⟨st⟩ := p
+          st.extra))
+    else
+      elabCommand (← `(command|
+        def $initId : $parserId :=
+          ⟨Yuzu.ParserState.init ()⟩))
+
+    elabCommand (← `(command|
+      def $expectedId (p : $parserId) : Array String :=
+        let ⟨st⟩ := p
+        st.expectedTokens $tableId))
+
+    elabCommand (← `(command|
+      def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
+        let ⟨st⟩ := p
+        let (tid, v) := $classifyId tok
+        match Yuzu.ParserState.step $tableId $reduceId st tok tid v with
+        | Except.ok st' => Except.ok ⟨st'⟩
+        | Except.error e => Except.error ($liftErrId e)))
+
+    if hasExtraArg then
+      elabCommand (← `(command|
+        def $endOfInputId (p : $parserId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+          let ⟨st⟩ := p
+          match Yuzu.ParserState.finish $tableId $reduceId st with
+          | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+          | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error e => Except.error ($liftErrId e)))
+      elabCommand (← `(command|
+        def $parseListId (extra : $extraArgTyTerm) (tokens : List $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) := do
+          let mut p := $initId extra
+          for tok in tokens do
+            p ← ($parseFnId p tok)
+          ($endOfInputId p)))
+      elabCommand (← `(command|
+        def $parseArrayId (extra : $extraArgTyTerm) (tokens : Array $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) := do
+          let mut p := $initId extra
+          for tok in tokens do
+            p ← ($parseFnId p tok)
+          ($endOfInputId p)))
+    else
+      elabCommand (← `(command|
+        def $endOfInputId (p : $parserId) : Except $parseErrId $startTyTerm :=
+          let ⟨st⟩ := p
+          match Yuzu.ParserState.finish $tableId $reduceId st with
+          | Except.ok ($qStartCtor res, _) => Except.ok res
+          | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error e => Except.error ($liftErrId e)))
+      elabCommand (← `(command|
+        def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm := do
+          let mut p := $initId
+          for tok in tokens do
+            p ← ($parseFnId p tok)
+          ($endOfInputId p)))
+      elabCommand (← `(command|
+        def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm := do
+          let mut p := $initId
+          for tok in tokens do
+            p ← ($parseFnId p tok)
+          ($endOfInputId p)))
+
+    elabCommand (← `(command| end $parserName))
+  | _ => throwUnsupportedSyntax
+
+end Yuzu.Elab
