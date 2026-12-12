@@ -19,23 +19,23 @@ monadic `Except`/`StateT` actions, and formal verification kernel.
 
 ## Table of Contents
 
-1. [Quick Example](#quick-example)
-2. [Theory of Operation](#theory-of-operation)
-3. [The Generated Parser Interface](#the-generated-parser-interface)
-4. [Differences from Yacc, Bison, Lemon, and Pomelo](#differences-from-yacc-bison-lemon-and-pomelo)
-5. [DSL Input Reference](#dsl-input-reference)
-   - [Terminals (`token`)](#terminals-token)
-   - [Non-Terminals (`start` and `rule`)](#non-terminals-start-and-rule)
-   - [Grammar Rules, Bindings, and Optional Symbols (`?`)](#grammar-rules-bindings-and-optional-symbols)
-   - [Semantic Action Arrows (`=>`, `=>?`, `=>!`)](#semantic-action-arrows)
-   - [Precedence and Associativity Rules](#precedence-and-associativity-rules)
-   - [Special Directives](#special-directives)
-6. [Generic Parsers](#generic-parsers)
-7. [Streaming and Zero-Copy Byte Slices](#streaming-and-zero-copy-byte-slices)
-8. [Error Handling and Diagnostics](#error-handling-and-diagnostics)
-9. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#algorithms-pager-lr1-lalr1-and-canonical-lr1)
-10. [Formal Verification (`Yuzu.Verify`)](#formal-verification-yuzuverify)
-11. [Programmatic API (Without Macros)](#programmatic-api-without-macros)
+1. [Quick Example](#Quick-Example)
+2. [Theory of Operation](#Theory-of-Operation)
+3. [The Generated Parser Interface](#The-Generated-Parser-Interface)
+4. [Differences from Yacc, Bison, Lemon, and Pomelo](#Differences-from-Yacc-Bison-Lemon-and-Pomelo)
+5. [DSL Input Reference](#DSL-Input-Reference)
+   - [Terminals (`token`)](#Terminals-token-and-token)
+   - [Non-Terminals (`start` and `rule`)](#Non-Terminals-start-and-rule)
+   - [Grammar Rules, Bindings, and Optional Symbols (`?`)](#Grammar-Rules-Bindings-and-Optional-Symbols)
+   - [Semantic Action Arrows (`=>`, `=>?`, `=>!`)](#Semantic-Action-Arrows)
+   - [Precedence and Associativity Rules](#Precedence-and-Associativity-Rules)
+   - [Special Directives](#Special-Directives)
+6. [Generic Parsers](#Generic-Parsers)
+7. [Streaming and Zero-Copy Byte Slices](#Streaming-and-Zero-Copy-Byte-Slices)
+8. [Error Handling and Diagnostics](#Error-Handling-and-Diagnostics)
+9. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#Algorithms-Pager-LR-1-LALR-1-and-Canonical-LR-1)
+10. [Formal Verification (`Yuzu.Verify`)](#Formal-Verification-Yuzu-Verify)
+11. [Programmatic API (Without Macros)](#Programmatic-API-Without-Macros)
 
 ---
 
@@ -220,7 +220,7 @@ yuzu MyParser (α : Type) [MyClass α] where
 ```
 
 Type and typeclass binders after the parser name are optional (see
-[Generic Parsers](#generic-parsers)). Declarations inside `where` must share the same
+[Generic Parsers](#Generic-Parsers)). Declarations inside `where` must share the same
 indentation level (`many1Indent`). Directives, `token`, `start`, and `rule` blocks may
 appear in any order, except that the relative order of `%left`, `%right`, and `%nonassoc`
 determines precedence levels (lowest first, highest last). Note that `token`, `start`,
