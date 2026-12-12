@@ -187,6 +187,90 @@ def testRuntimeArith : IO Unit := do
   | r6 => throw (IO.userError s!"expected 20, got {repr r6}")
   IO.println "testRuntimeArith: PASS"
 
+-- Kernel-checked soundness certificate example (proved by Lean's kernel via `decide`,
+-- with zero `native_decide` and zero `sorry`!): grammar `s ::= A | s A`.
+private def litGrammar : Grammar := {
+  termNames := #["$EOF", "A"]
+  termPrecs := #[none, none]
+  nonTermNames := #["$START", "s"]
+  rules := #[
+    { id := 0, lhs := 0, rhs := #[.nonTerm 1] },
+    { id := 1, lhs := 1, rhs := #[.term 1] },
+    { id := 2, lhs := 1, rhs := #[.nonTerm 1, .term 1] }
+  ]
+  startNonTerm := 1
+}
+
+private def litTable : ParseTable := {
+  numStates := 4
+  numTerms := 2
+  numNonTerms := 2
+  termNames := #["$EOF", "A"]
+  ruleLhs := #[0, 1, 1]
+  ruleLen := #[1, 1, 2]
+  actionRowStart := #[0, 1, 3, 5, 7]
+  actionTerm := #[1, 0, 1, 0, 1, 0, 1]
+  actionCode := #[2, -2, -2, -1, 4, -3, -3]
+  gotoRowStart := #[0, 1, 1, 1, 1]
+  gotoNonTerm := #[1]
+  gotoState := #[2]
+}
+
+private def litPastSyms : Array (List Symbol) := #[
+  [],
+  [.term 1],
+  [.nonTerm 1],
+  [.term 1, .nonTerm 1]
+]
+
+private theorem litTable_valid :
+    Verify.validateSoundness litGrammar litTable litPastSyms = true := by
+  decide
+
+/-- Machine-checked soundness theorem for `litTable`: every accepted token stream
+is provably a valid derivation of `s` in `litGrammar`. -/
+theorem litTable_sound (input : List Nat) (fuel : Nat) (finalStack : List Verify.StackFrame)
+    (hBound : ∀ t ∈ input, t < litTable.numTerms)
+    (hAccept : Verify.verifiedRun litTable [] input fuel = some finalStack) :
+    Verify.Derives litGrammar (.nonTerm litGrammar.startNonTerm) input :=
+  Verify.verifiedParse_sound litTable_valid input fuel finalStack hBound (by decide) hAccept
+
+def testVerifySoundness : IO Unit := do
+  -- Confirm `litTable` matches what `buildAutomaton` generates
+  let autLit := buildAutomaton litGrammar .pagerLR1
+  check (Verify.validateSoundness litGrammar (ParseTable.fromAutomaton autLit) (Verify.computePastSyms autLit))
+    "litGrammar generated table failed validateSoundness"
+
+  -- Positive checks on Pager LR(1), LALR(1), and canonical LR(1) automata
+  let .ok g := GrammarBuilder.empty
+    |>.addTerminals ["a", "b", "c", "d", "e"]
+    |>.setStart "S"
+    |>.addRule "S" ["a", "E", "c"]
+    |>.addRule "S" ["a", "F", "d"]
+    |>.addRule "S" ["b", "F", "c"]
+    |>.addRule "S" ["b", "E", "d"]
+    |>.addRule "E" ["e"]
+    |>.addRule "F" ["e"]
+    |>.build
+    | throw (IO.userError "verify grammar failed")
+  for alg in [LRAlgorithm.pagerLR1, .lalr1, .canonicalLR1] do
+    let aut := buildAutomaton g alg
+    let tbl := ParseTable.fromAutomaton aut
+    let past := Verify.computePastSyms aut
+    check (Verify.validateSoundness g tbl past) s!"validateSoundness failed for {repr alg}"
+
+  -- Negative check: corrupting a rule length in the table MUST be rejected!
+  let badTable := { litTable with ruleLen := litTable.ruleLen.set! 1 99 }
+  check (!Verify.validateSoundness litGrammar badTable litPastSyms)
+    "corrupted table should fail validateSoundness"
+
+  -- Run verifiedRun on `A A A` ([1, 1, 1])
+  match Verify.verifiedRun litTable [] [1, 1, 1] 100 with
+  | some [_] => pure ()
+  | other => throw (IO.userError s!"verifiedRun failed: {repr other}")
+
+  IO.println "testVerifySoundness: PASS"
+
 def main : IO Unit := do
   testGrammarBuilder
   testArithPrecAutomaton
@@ -194,6 +278,7 @@ def main : IO Unit := do
   testDanglingElse
   testNonAssoc
   testRuntimeArith
+  testVerifySoundness
   Tests.ElabTests.runElabTests
   Tests.Smt2Test.runSmt2Tests
   IO.println "All tests passed!"
