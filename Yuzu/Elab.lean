@@ -153,28 +153,49 @@ private def termSymValType (extraTokTy : Option Term) (payloadTy : Option Term) 
   | some et, none => pure et
   | some et, some pt => `($et × $pt)
 
-/-- Wrap `body` with a match unpacking `args[idx]!` for one bound RHS symbol. -/
+/-- Wrap `body` with a match unpacking `values[base + idx]!` for one bound RHS symbol. -/
 private def wrapBinding
-    (argsIdent : Ident)
+    (valuesIdent : Ident)
+    (baseIdent : Ident)
     (idx : Nat)
-    (ctorName : Name)
+    (ctorName : Option Name)
     (binding : RhsBinding)
     (hasPairPayload : Bool)
+    (isPureParser : Bool)
     (body : Term) : CommandElabM Term := do
-  let idxLit := Syntax.mkNumLit (toString idx)
-  let qCtor := qualSymValCtor ctorName
+  let idxExpr ←
+    if idx == 0 then pure (baseIdent : Term)
+    else
+      let idxLit := Syntax.mkNumLit (toString idx)
+      `($baseIdent + $idxLit)
+  let qEmpty := qualSymValCtor `empty
+  let fallback ←
+    if isPureParser then
+      `($qEmpty)
+    else
+      `(Yuzu.ReduceResult.error (Yuzu.ParseError.internalError "yuzu internal error: stack symbol type mismatch"))
   match binding with
   | .none => pure body
-  | .single id =>
-    `(match ($argsIdent)[$idxLit]! with
-      | $qCtor $id => $body
-      | _ => Except.error (Sum.inl "yuzu internal error: stack symbol type mismatch"))
+  | .single pat =>
+    match ctorName with
+    | none =>
+      `(match (() : Unit) with | $pat => $body)
+    | some cn =>
+      let qCtor := qualSymValCtor cn
+      `(match ($valuesIdent)[$idxExpr]! with
+        | $qCtor $pat => $body
+        | _ => $fallback)
   | .pair a b =>
     if !hasPairPayload then
       throwErrorAt a "two-argument binding `sym(a, b)` requires `%extra_token` and a token payload type"
-    `(match ($argsIdent)[$idxLit]! with
-      | $qCtor ($a, $b) => $body
-      | _ => Except.error (Sum.inl "yuzu internal error: stack symbol type mismatch"))
+    match ctorName with
+    | none =>
+      throwErrorAt a "two-argument binding `sym(a, b)` requires `%extra_token` and a token payload type"
+    | some cn =>
+      let qCtor := qualSymValCtor cn
+      `(match ($valuesIdent)[$idxExpr]! with
+        | $qCtor ($a, $b) => $body
+        | _ => $fallback)
 
 @[command_elab yuzuCmd]
 def elabYuzuCmd : CommandElab := fun stx => do
@@ -340,20 +361,25 @@ def elabYuzuCmd : CommandElab := fun stx => do
       tokenCtors := tokenCtors.push ctor
 
     -- 5. Emit `private inductive SymVal`
-    -- One constructor per terminal (1..<numTerms) and per non-terminal (1..<numNonTerms),
-    -- including expanded `X?` optional non-terminals!
+    -- Unit tokens (no payload and no `%extra_token`) reuse the 0-field `SymVal.empty`
+    -- scalar to avoid heap allocation on punctuation and keyword tokens.
     let mut symValCtors : Array (TSyntax ``Lean.Parser.Command.ctor) := #[]
-    symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | empty))
+    let emptyCtorId := mkIdent `empty
+    symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $emptyCtorId:ident))
+
+    let isUnitTerm (tName : String) : Bool :=
+      extraTokTy.isNone && (tokenMap[tName]?.bind (·.payloadTy)).isNone
 
     for tid in [1:grammar.numTerms] do
       let tName := grammar.termNames[tid]!
-      let pt := tokenMap[tName]?.bind (·.payloadTy)
-      let valTy ← termSymValType extraTokTy pt
-      let cname := mkIdent (symValTermCtor tid)
-      symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $valTy)))
+      if !isUnitTerm tName then
+        let pt := tokenMap[tName]?.bind (·.payloadTy)
+        let valTy ← termSymValType extraTokTy pt
+        let cname := mkIdent (symValTermCtor tid)
+        symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $valTy)))
 
-    -- Map from optional helper nonTermId -> (baseCtorName, baseIsPair)
-    let mut optHelperInfo : Std.HashMap Nat (Name × Nat) := {}
+    -- Map from optional helper nonTermId -> (Option baseCtorName, nid)
+    let mut optHelperInfo : Std.HashMap Nat (Option Name × Nat) := {}
 
     for nid in [1:grammar.numNonTerms] do
       let nName := grammar.nonTermNames[nid]!
@@ -366,11 +392,12 @@ def elabYuzuCmd : CommandElab := fun stx => do
         let (baseTy, baseCtor) ←
           if let some baseNid := nonTermIdOf[baseName]? then
             match nonTermMap[baseName]? with
-            | some baseNtd => pure (baseNtd.ty, symValNonTermCtor baseNid)
+            | some baseNtd => pure (baseNtd.ty, some (symValNonTermCtor baseNid))
             | none => throwErrorAt stx s!"cannot infer type of optional symbol '{nName}'"
           else if let some baseTid := termIdOf[baseName]? then
             let pt := tokenMap[baseName]?.bind (·.payloadTy)
-            pure (← termSymValType extraTokTy pt, symValTermCtor baseTid)
+            let ctorOpt := if isUnitTerm baseName then none else some (symValTermCtor baseTid)
+            pure (← termSymValType extraTokTy pt, ctorOpt)
           else
             throwErrorAt stx s!"unknown base symbol '{baseName}' in optional '{nName}'"
         optHelperInfo := optHelperInfo.insert nid (baseCtor, nid)
@@ -379,26 +406,31 @@ def elabYuzuCmd : CommandElab := fun stx => do
         throwErrorAt stx s!"internal error: non-terminal '{nName}' has no type declaration"
 
     -- 6. Emit `classifyToken`
+    let qEmptyCtor := qualSymValCtor `empty
     let mut classifyAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for td in tokenDecls do
       let some tid := termIdOf[td.name]?
         | throwErrorAt td.stx s!"internal error: unknown terminal '{td.name}'"
       let qTokCtor := qualTokenCtor td.name
       let tidLit := Syntax.mkNumLit (toString tid)
-      let qSvCtor := qualSymValCtor (symValTermCtor tid)
       let alt ← match extraTokTy, td.payloadTy with
         | none, none =>
-          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qSvCtor ()))
+          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qEmptyCtor))
         | none, some _ =>
+          let qSvCtor := qualSymValCtor (symValTermCtor tid)
           `(Lean.Parser.Term.matchAltExpr| | $qTokCtor v => ($tidLit, $qSvCtor v))
         | some _, none =>
+          let qSvCtor := qualSymValCtor (symValTermCtor tid)
           `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e => ($tidLit, $qSvCtor e))
         | some _, some _ =>
+          let qSvCtor := qualSymValCtor (symValTermCtor tid)
           `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e v => ($tidLit, $qSvCtor (e, v)))
       classifyAlts := classifyAlts.push alt
 
     -- 7. Emit `reduceAction`
-    let argsIdent := mkIdent `args
+    let isPureParser : Bool := !hasExtraArg && rules.all (·.actionKind == .pure)
+    let valuesIdent := mkIdent `values
+    let baseIdent := mkIdent `base
     let mut reduceAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for r in grammar.rules do
       if r.id == 0 then
@@ -412,17 +444,21 @@ def elabYuzuCmd : CommandElab := fun stx => do
           | throwErrorAt pr.stx s!"internal error: missing LHS '{pr.lhs}'"
         let lhsTy := lhsDecl.ty
         let body := pr.actionTerm
-        let mut expr ← match pr.actionKind with
-          | .pure =>
-            `(let __yuzu_res : $lhsTy := $body; Except.ok ($qLhsCtor __yuzu_res, $extraArgId))
-          | .fallible =>
-            `(match ($body : Except $errTyTerm $lhsTy) with
-              | Except.ok __yuzu_res => Except.ok ($qLhsCtor __yuzu_res, $extraArgId)
-              | Except.error __yuzu_err => Except.error (Sum.inr __yuzu_err))
-          | .stateful =>
-            `(match StateT.run ($body : StateT $extraArgTyTerm (Except $errTyTerm) $lhsTy) $extraArgId with
-              | Except.ok (__yuzu_res, __yuzu_extra') => Except.ok ($qLhsCtor __yuzu_res, __yuzu_extra')
-              | Except.error __yuzu_err => Except.error (Sum.inr __yuzu_err))
+        let mut expr ←
+          if isPureParser then
+            `(let __yuzu_res : $lhsTy := $body; $qLhsCtor __yuzu_res)
+          else
+            match pr.actionKind with
+            | .pure =>
+              `(let __yuzu_res : $lhsTy := $body; Yuzu.ReduceResult.ok ($qLhsCtor __yuzu_res) $extraArgId)
+            | .fallible =>
+              `(match ($body : Except $errTyTerm $lhsTy) with
+                | Except.ok __yuzu_res => Yuzu.ReduceResult.ok ($qLhsCtor __yuzu_res) $extraArgId
+                | Except.error __yuzu_err => Yuzu.ReduceResult.error (Yuzu.ParseError.custom __yuzu_err))
+            | .stateful =>
+              `(match StateT.run ($body : StateT $extraArgTyTerm (Except $errTyTerm) $lhsTy) $extraArgId with
+                | Except.ok (__yuzu_res, __yuzu_extra') => Yuzu.ReduceResult.ok ($qLhsCtor __yuzu_res) __yuzu_extra'
+                | Except.error __yuzu_err => Yuzu.ReduceResult.error (Yuzu.ParseError.custom __yuzu_err))
 
         -- Wrap with RHS argument matchers from right to left
         for revIdx in [:pr.rhs.size] do
@@ -431,29 +467,50 @@ def elabYuzuCmd : CommandElab := fun stx => do
           match r.rhs[idx]! with
           | .term tid =>
             let hasPair := extraTokTy.isSome && (tokenMap[item.symName]?.bind (·.payloadTy)).isSome
-            expr ← wrapBinding argsIdent idx (symValTermCtor tid) item.binding hasPair expr
+            let ctorOpt := if isUnitTerm item.symName then none else some (symValTermCtor tid)
+            expr ← wrapBinding valuesIdent baseIdent idx ctorOpt item.binding hasPair isPureParser expr
           | .nonTerm nid =>
-            expr ← wrapBinding argsIdent idx (symValNonTermCtor nid) item.binding false expr
+            expr ← wrapBinding valuesIdent baseIdent idx (some (symValNonTermCtor nid)) item.binding false isPureParser expr
 
         let alt ← `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $expr)
         reduceAlts := reduceAlts.push alt
       | none =>
         -- Auto-expanded optional helper rule (`X? ::= ε` or `X? ::= X`)
-        if let some (baseCtor, _) := optHelperInfo[r.lhs]? then
+        if let some (baseCtorOpt, _) := optHelperInfo[r.lhs]? then
           if r.rhs.isEmpty then
-            let alt ← `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Except.ok ($qLhsCtor none, $extraArgId))
+            let alt ←
+              if isPureParser then
+                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $qLhsCtor none)
+              else
+                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Yuzu.ReduceResult.ok ($qLhsCtor none) $extraArgId)
             reduceAlts := reduceAlts.push alt
           else
-            let qBaseCtor := qualSymValCtor baseCtor
-            let alt ← `(Lean.Parser.Term.matchAltExpr|
-              | $rIdLit =>
-                match ($argsIdent)[0]! with
-                | $qBaseCtor v => Except.ok ($qLhsCtor (some v), $extraArgId)
-                | _ => Except.error (Sum.inl "yuzu internal error: optional symbol type mismatch"))
+            let alt ← match baseCtorOpt, isPureParser with
+              | none, true =>
+                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $qLhsCtor (some ()))
+              | none, false =>
+                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Yuzu.ReduceResult.ok ($qLhsCtor (some ())) $extraArgId)
+              | some baseCtor, true =>
+                let qBaseCtor := qualSymValCtor baseCtor
+                `(Lean.Parser.Term.matchAltExpr|
+                  | $rIdLit =>
+                    match ($valuesIdent)[$baseIdent]! with
+                    | $qBaseCtor v => $qLhsCtor (some v)
+                    | _ => $qEmptyCtor)
+              | some baseCtor, false =>
+                let qBaseCtor := qualSymValCtor baseCtor
+                `(Lean.Parser.Term.matchAltExpr|
+                  | $rIdLit =>
+                    match ($valuesIdent)[$baseIdent]! with
+                    | $qBaseCtor v => Yuzu.ReduceResult.ok ($qLhsCtor (some v)) $extraArgId
+                    | _ => Yuzu.ReduceResult.error (Yuzu.ParseError.internalError "yuzu internal error: optional symbol type mismatch"))
             reduceAlts := reduceAlts.push alt
 
     -- Catch-all branch for `reduceAction`
-    reduceAlts := reduceAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => Except.error (Sum.inl "yuzu internal error: invalid rule id")))
+    if isPureParser then
+      reduceAlts := reduceAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $qEmptyCtor))
+    else
+      reduceAlts := reduceAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => Yuzu.ReduceResult.error (Yuzu.ParseError.internalError "yuzu internal error: invalid rule id")))
 
     -- Build `termNames` literal array
     let termNameLits : Array Term := grammar.termNames.map fun s => Syntax.mkStrLit s
@@ -467,7 +524,6 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let classifyId := mkIdent `classifyToken
     let reduceId := mkIdent `reduceAction
     let parseErrId := mkIdent `ParseError
-    let liftErrId := mkIdent `liftParseError
     let parserId := mkIdent `Parser
     let initId := mkIdent `Parser.init
     let extraFnId := mkIdent `Parser.extra
@@ -490,29 +546,29 @@ def elabYuzuCmd : CommandElab := fun stx => do
       deriving Inhabited))
 
     elabCommand (← `(command|
+      abbrev $parseErrId := Yuzu.ParseError $tokId $errTyTerm))
+
+    elabCommand (← `(command|
       def $tableId : Yuzu.ParseTable :=
         Yuzu.ParseTable.decodeCompact #[$termNameLits,*] $encodedLit))
 
     elabCommand (← `(command|
-      private def $classifyId (tok : $tokId) : Nat × $svId :=
+      @[inline]
+      private def $classifyId (tok : $tokId) : UInt32 × $svId :=
         match tok with
         $classifyAlts:matchAlt*))
 
-    elabCommand (← `(command|
-      private def $reduceId (ruleId : Nat) ($argsIdent : Array $svId) ($extraArgId : $extraArgTyTerm) :
-          Except (Sum String $errTyTerm) ($svId × $extraArgTyTerm) :=
-        match ruleId with
-        $reduceAlts:matchAlt*))
-
-    elabCommand (← `(command|
-      abbrev $parseErrId := Yuzu.ParseError $tokId $errTyTerm))
-
-    elabCommand (← `(command|
-      private def $liftErrId : Yuzu.ParseError $tokId (Sum String $errTyTerm) → $parseErrId
-        | .syntaxError u e => .syntaxError u e
-        | .custom (.inl msg) => .internalError msg
-        | .custom (.inr err) => .custom err
-        | .internalError msg => .internalError msg))
+    if isPureParser then
+      elabCommand (← `(command|
+        private def $reduceId (ruleId : UInt32) ($valuesIdent : @& Array $svId) ($baseIdent : Nat) : $svId :=
+          match ruleId with
+          $reduceAlts:matchAlt*))
+    else
+      elabCommand (← `(command|
+        private def $reduceId (ruleId : UInt32) ($valuesIdent : @& Array $svId) ($baseIdent : Nat) ($extraArgId : $extraArgTyTerm) :
+            Yuzu.ReduceResult $tokId $errTyTerm $svId $extraArgTyTerm :=
+          match ruleId with
+          $reduceAlts:matchAlt*))
 
     elabCommand (← `(command|
       structure $parserId where
@@ -536,54 +592,82 @@ def elabYuzuCmd : CommandElab := fun stx => do
         let ⟨st⟩ := p
         st.expectedTokens $tableId))
 
-    elabCommand (← `(command|
-      def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
-        let ⟨st⟩ := p
-        let (tid, v) := $classifyId tok
-        match Yuzu.ParserState.step $tableId $reduceId st tok tid v with
-        | Except.ok st' => Except.ok ⟨st'⟩
-        | Except.error e => Except.error ($liftErrId e)))
-
-    if hasExtraArg then
+    if isPureParser then
       elabCommand (← `(command|
-        def $endOfInputId (p : $parserId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+        def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
           let ⟨st⟩ := p
-          match Yuzu.ParserState.finish $tableId $reduceId st with
-          | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
-          | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
-          | Except.error e => Except.error ($liftErrId e)))
-      elabCommand (← `(command|
-        def $parseListId (extra : $extraArgTyTerm) (tokens : List $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) := do
-          let mut p := $initId extra
-          for tok in tokens do
-            p ← ($parseFnId p tok)
-          ($endOfInputId p)))
-      elabCommand (← `(command|
-        def $parseArrayId (extra : $extraArgTyTerm) (tokens : Array $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) := do
-          let mut p := $initId extra
-          for tok in tokens do
-            p ← ($parseFnId p tok)
-          ($endOfInputId p)))
-    else
+          let (tid, v) := $classifyId tok
+          match Yuzu.ParserState.stepPure $tableId $reduceId st tok tid v with
+          | Except.ok st' => Except.ok ⟨st'⟩
+          | Except.error e => Except.error e))
       elabCommand (← `(command|
         def $endOfInputId (p : $parserId) : Except $parseErrId $startTyTerm :=
           let ⟨st⟩ := p
-          match Yuzu.ParserState.finish $tableId $reduceId st with
-          | Except.ok ($qStartCtor res, _) => Except.ok res
-          | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
-          | Except.error e => Except.error ($liftErrId e)))
+          match Yuzu.ParserState.finishPure $tableId $reduceId st with
+          | Except.ok ($qStartCtor res) => Except.ok res
+          | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error e => Except.error e))
       elabCommand (← `(command|
-        def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm := do
-          let mut p := $initId
-          for tok in tokens do
-            p ← ($parseFnId p tok)
-          ($endOfInputId p)))
+        def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm :=
+          match Yuzu.ParserState.parseListPure $tableId $classifyId $reduceId tokens with
+          | Except.ok ($qStartCtor res) => Except.ok res
+          | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error e => Except.error e))
       elabCommand (← `(command|
-        def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm := do
-          let mut p := $initId
-          for tok in tokens do
-            p ← ($parseFnId p tok)
-          ($endOfInputId p)))
+        def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm :=
+          match Yuzu.ParserState.parseArrayPure $tableId $classifyId $reduceId tokens with
+          | Except.ok ($qStartCtor res) => Except.ok res
+          | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+          | Except.error e => Except.error e))
+    else
+      elabCommand (← `(command|
+        def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
+          let ⟨st⟩ := p
+          let (tid, v) := $classifyId tok
+          match Yuzu.ParserState.stepSlice $tableId $reduceId st tok tid v with
+          | Except.ok st' => Except.ok ⟨st'⟩
+          | Except.error e => Except.error e))
+
+      if hasExtraArg then
+        elabCommand (← `(command|
+          def $endOfInputId (p : $parserId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+            let ⟨st⟩ := p
+            match Yuzu.ParserState.finishSlice $tableId $reduceId st with
+            | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          def $parseListId (extra : $extraArgTyTerm) (tokens : List $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+            match Yuzu.ParserState.parseListSlice $tableId $classifyId $reduceId extra tokens with
+            | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          def $parseArrayId (extra : $extraArgTyTerm) (tokens : Array $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+            match Yuzu.ParserState.parseArraySlice $tableId $classifyId $reduceId extra tokens with
+            | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
+      else
+        elabCommand (← `(command|
+          def $endOfInputId (p : $parserId) : Except $parseErrId $startTyTerm :=
+            let ⟨st⟩ := p
+            match Yuzu.ParserState.finishSlice $tableId $reduceId st with
+            | Except.ok ($qStartCtor res, _) => Except.ok res
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm :=
+            match Yuzu.ParserState.parseListSlice $tableId $classifyId $reduceId () tokens with
+            | Except.ok ($qStartCtor res, _) => Except.ok res
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
+        elabCommand (← `(command|
+          def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm :=
+            match Yuzu.ParserState.parseArraySlice $tableId $classifyId $reduceId () tokens with
+            | Except.ok ($qStartCtor res, _) => Except.ok res
+            | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
+            | Except.error e => Except.error e))
 
     elabCommand (← `(command| end $parserName))
   | _ => throwUnsupportedSyntax

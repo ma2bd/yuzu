@@ -204,13 +204,17 @@ def lookupGoto (t : ParseTable) (state : Nat) (nonTermId : Nat) : Option Nat :=
   else
     none
 
+private theorem usize_lt_to_nat_lt {α : Type} {a : Array α} {i : USize}
+    (h : i < a.usize) : i.toNat < a.size :=
+  Nat.lt_of_lt_of_le (show i.toNat < a.size % USize.size from h) (Nat.mod_le _ _)
+
 /-- Fast O(1) encoded action lookup (`0` = error, `> 0` = shift `code-1`, `-1` = accept, `< -1` = reduce `(-code)-1`).
 Falls back to CSR if `flatAction` was not populated. -/
 @[inline]
 def lookupActionCodeFast (t : ParseTable) (state : UInt32) (termId : UInt32) : Int32 :=
   let idx := state.toUSize * t.numTermsU + termId.toUSize
-  if h : idx.toNat < t.flatAction.size then
-    t.flatAction.uget idx h
+  if h : idx < t.flatAction.usize then
+    t.flatAction.uget idx (usize_lt_to_nat_lt h)
   else
     match t.lookupAction state.toNat termId.toNat with
     | some act => encodeAction act
@@ -221,26 +225,26 @@ Falls back to CSR if `flatGoto` was not populated. -/
 @[inline]
 def lookupGotoFast (t : ParseTable) (state : UInt32) (nonTermId : UInt32) : UInt32 :=
   let idx := state.toUSize * t.numNonTermsU + nonTermId.toUSize
-  if h : idx.toNat < t.flatGoto.size then
-    t.flatGoto.uget idx h
+  if h : idx < t.flatGoto.usize then
+    t.flatGoto.uget idx (usize_lt_to_nat_lt h)
   else
     match t.lookupGoto state.toNat nonTermId.toNat with
     | some s => (s + 1).toUInt32
     | none => 0
 
-/-- Fast unboxed rule length lookup. -/
+/-- Fast unboxed rule length lookup (`UInt32`). -/
 @[inline]
 def ruleLenFast (t : ParseTable) (ruleId : USize) : Nat :=
-  if h : ruleId.toNat < t.ruleLen32.size then
-    (t.ruleLen32.uget ruleId h).toNat
+  if h : ruleId < t.ruleLen32.usize then
+    (t.ruleLen32.uget ruleId (usize_lt_to_nat_lt h)).toNat
   else
     t.ruleLen.getD ruleId.toNat 0
 
-/-- Fast unboxed rule LHS lookup. -/
+/-- Fast unboxed rule LHS lookup (`UInt32`). -/
 @[inline]
 def ruleLhsFast (t : ParseTable) (ruleId : USize) : UInt32 :=
-  if h : ruleId.toNat < t.ruleLhs32.size then
-    t.ruleLhs32.uget ruleId h
+  if h : ruleId < t.ruleLhs32.usize then
+    t.ruleLhs32.uget ruleId (usize_lt_to_nat_lt h)
   else
     (t.ruleLhs.getD ruleId.toNat 0).toUInt32
 
