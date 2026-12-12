@@ -11,9 +11,9 @@ An inline **Pager LR(1) / LALR(1) push-parser generator** for **Lean 4**, inspir
 
 - **Inline Lean 4 DSL (`yuzu Name where ...`)** — No external build tools or separate `.y` files; semantic actions are ordinary typechecked Lean expressions with full IDE diagnostics.
 - **Pager LR(1) by default** (also supports `%algorithm lalr` and `%algorithm canonical`) — Produces LALR-sized tables while avoiding spurious LALR reduce/reduce conflicts.
-- **Pure push-parser API** — `Parser.init`, `Parser.parse : Parser → Token → Except ParseError Parser`, and `Parser.endOfInput` (reentrant, streaming-friendly, decoupled from lexing), plus `parseList` / `parseArray` helpers and exact `expectedTokens` error reporting.
+- **Pure push & streaming API** — `Parser.init`, `Parser.parse` (single token), `Parser.parseArray` (chunked/batched push), `Parser.endOfInput`, `parseStream` / `parseStreamWith` (zero-buffer pull streaming), `parseList` / `parseArray` helpers, and exact `expectedTokens` error reporting.
 - **Pomelo-style ergonomics:**
-  - Typed `inductive Token` with per-terminal payload types
+  - Generated `inductive Token` with per-terminal payload types, **or** bring-your-own external token inductive via `%token MyLexer.Token`
   - Optional RHS symbols (`args?(xs)` → `Option α`)
   - Operator precedence & associativity (`%left`, `%right`, `%nonassoc`, rule `[Prec]` overrides)
   - Token fallbacks (`%fallback`), wildcards (`%wildcard`), and token classes (`%token_class`)
@@ -81,7 +81,8 @@ def stepExample : Except CalcParser.ParseError Int := do
 | Construct | Meaning |
 | :--- | :--- |
 | `%error Ty` | Custom error type `ErrTy` for `=>?`/`=>!` actions (default: `Unit`). |
-| `%extra_token Ty` | Extra payload (e.g. `Span`) prepended to every `Token` constructor; destructure with `Sym(sp, val)`. |
+| `%token IndTy` | Bring your own external `inductive` token type (e.g. `MyLexer.Token` or `(MyGenToken α)`). |
+| `%extra_token Ty` | Extra payload (e.g. `Span`) prepended to every generated `Token` constructor; destructure with `Sym(sp, val)`. |
 | `%extra_argument name : Ty` | Threaded context passed to `Parser.init` and returned from `Parser.endOfInput`. |
 | `%algorithm pager \| lalr \| canonical` | Select LR(1) construction algorithm (default: `pager`). |
 | `%allow_conflicts` | Suppress warnings for unresolved shift/reduce or reduce/reduce conflicts. |

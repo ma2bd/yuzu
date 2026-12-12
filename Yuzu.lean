@@ -114,14 +114,19 @@ For `yuzu MyParser where ...`, `yuzu` creates a namespace `MyParser` with the fo
 public definitions:
 
 ### `MyParser.Token`
-An `inductive` type deriving `Repr` and `BEq`, with one constructor per `token`
-declaration:
-- Without `%extra_token`:
-  - `token Plus` generates `| Plus`
-  - `token Num : Int` generates `| Num (val : Int)`
-- With `%extra_token Span`:
-  - `token Plus` generates `| Plus (extra : Span)`
-  - `token Num : Int` generates `| Num (extra : Span) (val : Int)`
+Either:
+- **Generated (default):** An `inductive` type deriving `Repr` and `BEq`, with one
+  constructor per `token` declaration:
+  - Without `%extra_token`:
+    - `token Plus` generates `| Plus`
+    - `token Num : Int` generates `| Num (val : Int)`
+  - With `%extra_token Span`:
+    - `token Plus` generates `| Plus (extra : Span)`
+    - `token Num : Int` generates `| Num (extra : Span) (val : Int)`
+- **External (`%token MyLexer.Token`):** An `abbrev Token := MyLexer.Token` alias to an
+  existing `inductive` type whose constructors and field types are inspected directly from
+  Lean's environment (supporting 0-field unit constructors, 1-field payloads, 2-field
+  `Sym(a, b)` pair constructors, and generic inductives like `%token (MyGenToken α)`).
 
 ### `MyParser.ParseError`
 An abbreviation for `Yuzu.ParseError MyParser.Token ErrTy` (where `ErrTy` defaults to
@@ -140,6 +145,9 @@ An opaque, pure, immutable push-parser state (`ParserState`):
   `%extra_argument` is declared)* — creates a fresh parser at LR state `0`.
 - `Parser.parse (p : Parser) (tok : Token) : Except ParseError Parser` — feeds one token
   into the parser, executing zero or more reductions followed by a shift.
+- `Parser.parseArray (p : Parser) (tokens : @& Array Token) : Except ParseError Parser` —
+  feeds a **chunk/batch** of tokens into an existing `Parser` using a single tight
+  tail-recursive loop (ideal for $O(1)$-memory token batching in streaming lexers).
 - `Parser.endOfInput (p : Parser) : Except ParseError StartTy` *(or
   `Except ParseError (StartTy × ExtraTy)` when `%extra_argument` is declared)* — signals
   end-of-input, runs final reductions, and returns the start symbol's value.
@@ -148,11 +156,15 @@ An opaque, pure, immutable push-parser state (`ParserState`):
 - `Parser.extra (p : Parser) : ExtraTy` *(generated when `%extra_argument` is declared)*
   — inspects the current threaded extra argument.
 
-### Convenience Drivers & Metadata
+### Convenience Drivers, Streaming, & Metadata
 - `MyParser.parseList` — feeds all tokens from a `List Token` and calls `endOfInput`.
 - `MyParser.parseArray` — feeds all tokens from an `Array Token` and calls `endOfInput`.
-- `MyParser.table : Yuzu.ParseTable` — the generated CSR parse table (can be inspected
-  for state counts or passed to `Yuzu.Verify`).
+- `MyParser.parseStream (nextToken : σ → Option (Token × σ)) (init : σ)` — zero-buffer
+  pull streaming driver for infallible step lexers.
+- `MyParser.parseStreamWith (nextToken : σ → Yuzu.StreamStep Token σ LexErr) (init : σ)`
+  — zero-buffer pull streaming driver with custom lexer errors (`Yuzu.StreamStep`).
+- `MyParser.table : Yuzu.ParseTable` — the generated CSR + O(1) flat parse table (can be
+  inspected for state counts or passed to `Yuzu.Verify`).
 
 ---
 
@@ -214,7 +226,7 @@ determines precedence levels (lowest first, highest last). Note that `token`, `s
 and `rule` are contextual inside `yuzu` blocks and are **not** reserved as global Lean
 keywords.
 
-### Terminals (`token`)
+### Terminals (`token` and `%token`)
 
 Declare unit (payload-less) terminals—one or several per line—or a terminal carrying a
 Lean payload type:
@@ -226,6 +238,26 @@ token Ident : String
 ```
 
 Duplicate token names are rejected at elaboration time.
+
+Alternatively, bring an existing `inductive` token type from another module via `%token`:
+
+```lean
+inductive MyLexToken where
+  | Ident (span : Span) (name : String)
+  | Num (val : Int)
+  | Plus | Minus
+  | Comment (text : String) -- unused constructors cleanly trigger syntaxError if passed
+
+yuzu MyParser where
+  %token MyLexToken
+  start item : String × Int
+    | Ident(sp, name) Plus Num(n) => (s!"{name}@{sp.startPos}", n)
+```
+
+`%token` automatically registers every constructor of the inductive as a terminal, maps
+0-field constructors to unboxed unit scalars, 1-field constructors to `Sym(v)`, and
+2-field constructors to `Sym(a, b)` (or `Sym(pair)`). `%token` cannot be combined with
+inline `token` or `%extra_token` declarations.
 
 ### Non-Terminals (`start` and `rule`)
 
@@ -320,7 +352,8 @@ blocks (indent continuation lines further than the `|` bar).
 | Directive | Description |
 | :--- | :--- |
 | `%error Ty` | Sets the custom error type `ErrTy` returned by `=>?` / `=>!` actions and wrapped in `ParseError.custom`. Does **not** require `Inhabited`. Defaults to `Unit`. |
-| `%extra_token Ty` | Prepends an `extra : Ty` field (e.g. `Span`) to every constructor of `Token`. |
+| `%token IndTy` | Uses an existing external `inductive` type (e.g. `MyLexer.Token` or `(MyGenToken α)`) as `Token` instead of generating a new `inductive Token`. |
+| `%extra_token Ty` | Prepends an `extra : Ty` field (e.g. `Span`) to every constructor of a generated `Token`. |
 | `%extra_argument name : Ty` | Threads an extra argument of type `Ty` through `Parser.init`, `Parser.endOfInput`, `parseList`, `parseArray`, and exposes it as `name` inside actions (and as state in `=>!`). |
 | `%extra_argument Ty` | Shorthand for `%extra_argument extra : Ty`. |
 | `%algorithm pager \| lalr \| canonical` | Selects the LR(1) state-machine construction algorithm. Defaults to `pager`. |
