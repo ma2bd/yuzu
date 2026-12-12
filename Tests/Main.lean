@@ -1,5 +1,6 @@
 import Yuzu
 import Tests.ElabTests
+import Tests.Smt2Test
 
 open Yuzu
 
@@ -194,4 +195,5 @@ def main : IO Unit := do
   testNonAssoc
   testRuntimeArith
   Tests.ElabTests.runElabTests
+  Tests.Smt2Test.runSmt2Tests
   IO.println "All tests passed!"
