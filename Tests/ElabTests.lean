@@ -121,6 +121,69 @@ yuzu TokenClassParser where
         | .Minus => a - b
         | _ => 0
 
+-- 7. Generic parser with typeclass parameter (`Token` is non-generic, `Parser` is generic)
+class ExprOps (α : Type) where
+  lit : Int → α
+  add : α → α → α
+  mul : α → α → α
+
+instance : ExprOps Int where
+  lit n := n
+  add a b := a + b
+  mul a b := a * b
+
+instance : ExprOps String where
+  lit n := toString n
+  add a b := s!"({a} + {b})"
+  mul a b := s!"({a} * {b})"
+
+yuzu GenExprParser (α : Type) [ExprOps α] where
+  token Num : Int
+  token Plus Star LParen RParen
+
+  %left Plus
+  %left Star
+
+  start expr : α
+    | Num(n)                 => ExprOps.lit n
+    | expr(a) Plus expr(b)   => ExprOps.add a b
+    | expr(a) Star expr(b)   => ExprOps.mul a b
+    | LParen expr(e) RParen  => e
+
+-- 8. Generic visitor parser with `%extra_argument` and `%error` (smt2parser-style)
+class MiniVisitor (V : Type) (Out Err : outParam Type) where
+  visitNum : Int → StateT V (Except Err) Out
+  visitAdd : Out → Out → StateT V (Except Err) Out
+
+structure EvalVisitor where
+  ops : Nat := 0
+  deriving Repr, BEq
+
+instance : MiniVisitor EvalVisitor Int String where
+  visitNum n := do modify fun s => { s with ops := s.ops + 1 }; pure n
+  visitAdd a b := do modify fun s => { s with ops := s.ops + 1 }; pure (a + b)
+
+yuzu VisitorParser (V : Type) {Out Err : Type} [MiniVisitor V Out Err] where
+  %error Err
+  %extra_argument vis : V
+
+  token Num : Int
+  token Plus
+  %left Plus
+
+  start expr : Out
+    | Num(n)               =>! MiniVisitor.visitNum n
+    | expr(a) Plus expr(b) =>! MiniVisitor.visitAdd a b
+
+-- 9. Generic parser whose `Token` itself carries a generic type parameter
+yuzu GenericTokParser (α : Type) where
+  token Lit : α
+  token Comma
+
+  start items : List α
+    | Lit(x) => [x]
+    | items(xs) Comma Lit(x) => xs ++ [x]
+
 def runElabTests : IO Unit := do
   -- CalcParser tests
   match CalcParser.parseList [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
@@ -192,6 +255,35 @@ def runElabTests : IO Unit := do
   match TokenClassParser.parseList [.DecInt 10, .Plus, .HexInt 16, .Minus, .DecInt 6] with
   | .ok 20 => pure ()
   | other => throw (IO.userError s!"TokenClassParser failed: {repr other}")
+
+  -- GenExprParser tests: instantiate same generated parser at `Int` and `String`
+  match GenExprParser.parseList Int [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
+  | .ok 14 => pure ()
+  | other => throw (IO.userError s!"GenExprParser Int failed: {repr other}")
+
+  match GenExprParser.parseList String [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
+  | .ok "(2 + (3 * 4))" => pure ()
+  | other => throw (IO.userError s!"GenExprParser String failed: {repr other}")
+
+  -- Push API with dot notation on generic parser
+  let mut gp := GenExprParser.Parser.init String
+  for tok in [GenExprParser.Token.Num 6, .Star, .Num 7] do
+    match gp.parse tok with
+    | .ok gp' => gp := gp'
+    | .error e => throw (IO.userError s!"GenExprParser step failed: {repr e}")
+  match gp.endOfInput with
+  | .ok "(6 * 7)" => pure ()
+  | other => throw (IO.userError s!"GenExprParser endOfInput failed: {repr other}")
+
+  -- VisitorParser tests
+  match VisitorParser.parseList EvalVisitor {} [.Num 10, .Plus, .Num 20, .Plus, .Num 12] with
+  | .ok (42, { ops := 5 }) => pure ()
+  | other => throw (IO.userError s!"VisitorParser failed: {repr other}")
+
+  -- GenericTokParser tests (generic Token payload)
+  match GenericTokParser.parseList String [.Lit "a", .Comma, .Lit "b", .Comma, .Lit "c"] with
+  | .ok ["a", "b", "c"] => pure ()
+  | other => throw (IO.userError s!"GenericTokParser failed: {repr other}")
 
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1

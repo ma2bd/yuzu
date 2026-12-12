@@ -94,7 +94,7 @@ syntax "%token_class " ident (colGt ident)+ : yuzu_decl
 syntax ident ident " : " term (colGt yuzu_alt)* : yuzu_decl
 syntax ident (colGt ident)+ : yuzu_decl
 
-syntax (name := yuzuCmd) "yuzu " ident " where" many1Indent(yuzu_decl) : command
+syntax (name := yuzuCmd) "yuzu " ident bracketedBinder* " where" many1Indent(yuzu_decl) : command
 
 private def parseBinder (stx : Syntax) : CommandElabM Term := do
   match stx with
@@ -216,10 +216,64 @@ private def wrapBinding
         | some ($a, $b) => $body
         | none => $fallback)
 
+/-- Check whether a `Syntax` tree references any identifier in `names`. -/
+private partial def syntaxMentionsAny (names : Std.HashSet Name) (stx : Syntax) : Bool :=
+  match stx with
+  | .ident _ _ val _ => names.contains val || names.contains val.eraseMacroScopes
+  | .node _ _ args => args.any (syntaxMentionsAny names)
+  | _ => false
+
+/-- Inspect `bracketedBinder*` to collect:
+- `binderNames`: all non-instance binder parameter names
+- `argIdents`: identifiers for forwarding non-instance binders via `($x := $x)`
+- `implicitBinders`: same binders with explicit `(x : T)` converted to `{x : T}` for dot-notation methods
+-/
+private def analyzeBinders (binders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)) :
+    CommandElabM (Std.HashSet Name × Array Ident × Array (TSyntax ``Lean.Parser.Term.bracketedBinder)) := do
+  let mut names : Std.HashSet Name := {}
+  let mut argIdents : Array Ident := #[]
+  let mut implicitBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
+  for b in binders do
+    match b with
+    | `(bracketedBinder| ( $ids:ident* $[: $ty]? )) =>
+      for id in ids do
+        let n := id.getId.eraseMacroScopes
+        names := names.insert n
+        argIdents := argIdents.push id
+      let imp ← `(bracketedBinder| { $ids:ident* $[: $ty]? })
+      implicitBinders := implicitBinders.push imp
+    | `(bracketedBinder| { $ids:ident* $[: $ty]? }) =>
+      for id in ids do
+        let n := id.getId.eraseMacroScopes
+        names := names.insert n
+        argIdents := argIdents.push id
+      implicitBinders := implicitBinders.push b
+    | `(bracketedBinder| ⦃ $ids:ident* $[: $ty]? ⦄) =>
+      for id in ids do
+        let n := id.getId.eraseMacroScopes
+        names := names.insert n
+        argIdents := argIdents.push id
+      implicitBinders := implicitBinders.push b
+    | `(bracketedBinder| [ $[$_id:ident :]? $_ty:term ]) =>
+      implicitBinders := implicitBinders.push b
+    | _ =>
+      implicitBinders := implicitBinders.push b
+  return (names, argIdents, implicitBinders)
+
+/-- Apply named binder arguments `($x := $x)` in a single flat application node so
+implicit binders are bound simultaneously rather than eagerly inserted between arguments. -/
+private def applyNamedArgs (id : Ident) (args : Array Ident) : CommandElabM Term := do
+  if args.isEmpty then
+    return (id : Term)
+  else
+    let namedStx ← args.mapM fun x => `(Lean.Parser.Term.namedArgument| ($x:ident := $x))
+    return ⟨mkNode ``Lean.Parser.Term.app #[id.raw, mkNullNode (namedStx.map (·.raw))]⟩
+
 @[command_elab yuzuCmd]
 def elabYuzuCmd : CommandElab := fun stx => do
   match stx with
-  | `(yuzuCmd| yuzu $parserName:ident where $decls:yuzu_decl*) =>
+  | `(yuzuCmd| yuzu $parserName:ident $binders:bracketedBinder* where $decls:yuzu_decl*) =>
+    let (binderNames, namedArgs, implicitBinders) ← analyzeBinders binders
     let mut errTy : Option Term := none
     let mut extraTokTy : Option Term := none
     let mut extraArgTy : Option Term := none
@@ -317,8 +371,24 @@ def elabYuzuCmd : CommandElab := fun stx => do
           tokenMap := tokenMap.insert name td
       | _ => throwErrorAt d "unrecognized yuzu declaration"
 
+    -- Check whether `Token` or `ParseError` depend on any generic parser binders
+    let tokenUsesBinders : Bool :=
+      !binderNames.isEmpty && (
+        (extraTokTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false ||
+        tokenDecls.any fun td => (td.payloadTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false)
+    let errUsesBinders : Bool :=
+      tokenUsesBinders ||
+      (!binderNames.isEmpty && (errTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false)
+
+    let tokBinders := if tokenUsesBinders then binders else #[]
+    let tokNamedArgs := if tokenUsesBinders then namedArgs else #[]
+    let errBinders := if errUsesBinders then binders else #[]
+    let errNamedArgs := if errUsesBinders then namedArgs else #[]
+
+    let tokId := mkIdent `Token
+    let tokTyTerm ← applyNamedArgs tokId tokNamedArgs
+
     -- Desugar `%token_class cls Tok1 Tok2 ...` into a non-terminal and unit passthrough rules
-    let tokTypeIdent := mkIdent `Token
     for (clsId, memberIds) in tokenClassDecls do
       let clsName := clsId.getId.toString
       if tokenMap.contains clsName || nonTermMap.contains clsName then
@@ -331,7 +401,7 @@ def elabYuzuCmd : CommandElab := fun stx => do
       let allUnit := extraTokTy.isNone && firstTok.payloadTy.isNone
       let clsTy ←
         if allUnit then
-          `($tokTypeIdent)
+          pure tokTyTerm
         else
           termSymValType extraTokTy firstTok.payloadTy
       let ntd : ParsedNonTermDecl := { name := clsName, stx := clsId, ty := clsTy, isStart := false }
@@ -641,7 +711,6 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let qStartCtor := qualSymValCtor (symValNonTermCtor grammar.startNonTerm)
 
     -- 8. Elaborate generated namespace & definitions (unhygienic user-facing names via mkIdent)
-    let tokId := mkIdent `Token
     let svId := mkIdent `SymVal
     let tableId := mkIdent `table
     let classifyId := mkIdent `classifyToken
@@ -656,20 +725,26 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let parseListId := mkIdent `parseList
     let parseArrayId := mkIdent `parseArray
 
+    let svTyTerm ← applyNamedArgs svId namedArgs
+    let parseErrTyTerm ← applyNamedArgs parseErrId errNamedArgs
+    let parserTyTerm ← applyNamedArgs parserId namedArgs
+    let classifyApp ← applyNamedArgs classifyId namedArgs
+    let reduceApp ← applyNamedArgs reduceId namedArgs
+
     elabCommand (← `(command| namespace $parserName))
 
     elabCommand (← `(command|
-      inductive $tokId where
+      inductive $tokId $tokBinders* where
         $tokenCtors*
       deriving Repr, BEq))
 
     elabCommand (← `(command|
-      private inductive $svId where
+      private inductive $svId $binders* where
         $symValCtors*
       deriving Inhabited))
 
     elabCommand (← `(command|
-      abbrev $parseErrId := Yuzu.ParseError $tokId $errTyTerm))
+      abbrev $parseErrId $errBinders* := Yuzu.ParseError $tokTyTerm $errTyTerm))
 
     elabCommand (← `(command|
       def $tableId : Yuzu.ParseTable :=
@@ -677,117 +752,117 @@ def elabYuzuCmd : CommandElab := fun stx => do
 
     elabCommand (← `(command|
       @[inline]
-      private def $classifyId (tok : $tokId) : UInt32 × $svId :=
+      private def $classifyId $implicitBinders* (tok : $tokTyTerm) : UInt32 × $svTyTerm :=
         match tok with
         $classifyAlts:matchAlt*))
 
     if isPureParser then
       elabCommand (← `(command|
-        private def $reduceId (ruleId : UInt32) ($valuesIdent : @& Array $svId) ($baseIdent : Nat) : $svId :=
+        private def $reduceId $implicitBinders* (ruleId : UInt32) ($valuesIdent : @& Array $svTyTerm) ($baseIdent : Nat) : $svTyTerm :=
           match ruleId with
           $reduceAlts:matchAlt*))
     else
       elabCommand (← `(command|
-        private def $reduceId (ruleId : UInt32) ($valuesIdent : @& Array $svId) ($baseIdent : Nat) ($extraArgId : $extraArgTyTerm) :
-            Yuzu.ReduceResult $tokId $errTyTerm $svId $extraArgTyTerm :=
+        private def $reduceId $implicitBinders* (ruleId : UInt32) ($valuesIdent : @& Array $svTyTerm) ($baseIdent : Nat) ($extraArgId : $extraArgTyTerm) :
+            Yuzu.ReduceResult $tokTyTerm $errTyTerm $svTyTerm $extraArgTyTerm :=
           match ruleId with
           $reduceAlts:matchAlt*))
 
     elabCommand (← `(command|
-      structure $parserId where
-        private state : Yuzu.ParserState $svId $extraArgTyTerm))
+      structure $parserId $binders* where
+        private state : Yuzu.ParserState $svTyTerm $extraArgTyTerm))
 
     if hasExtraArg then
       elabCommand (← `(command|
-        def $initId (extra : $extraArgTyTerm) : $parserId :=
+        def $initId $binders* (extra : $extraArgTyTerm) : $parserTyTerm :=
           ⟨Yuzu.ParserState.init extra⟩))
       elabCommand (← `(command|
-        def $extraFnId (p : $parserId) : $extraArgTyTerm :=
+        def $extraFnId $implicitBinders* (p : $parserTyTerm) : $extraArgTyTerm :=
           let ⟨st⟩ := p
           st.extra))
     else
       elabCommand (← `(command|
-        def $initId : $parserId :=
+        def $initId $binders* : $parserTyTerm :=
           ⟨Yuzu.ParserState.init ()⟩))
 
     elabCommand (← `(command|
-      def $expectedId (p : $parserId) : Array String :=
+      def $expectedId $implicitBinders* (p : $parserTyTerm) : Array String :=
         let ⟨st⟩ := p
         st.expectedTokens $tableId))
 
     if isPureParser then
       elabCommand (← `(command|
-        def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
+        def $parseFnId $implicitBinders* (p : $parserTyTerm) (tok : $tokTyTerm) : Except $parseErrTyTerm $parserTyTerm :=
           let ⟨st⟩ := p
-          let (tid, v) := $classifyId tok
-          match Yuzu.ParserState.stepPure $tableId $reduceId st tok tid v with
+          let (tid, v) := $classifyApp tok
+          match Yuzu.ParserState.stepPure $tableId $reduceApp st tok tid v with
           | Except.ok st' => Except.ok ⟨st'⟩
           | Except.error e => Except.error e))
       elabCommand (← `(command|
-        def $endOfInputId (p : $parserId) : Except $parseErrId $startTyTerm :=
+        def $endOfInputId $implicitBinders* (p : $parserTyTerm) : Except $parseErrTyTerm $startTyTerm :=
           let ⟨st⟩ := p
-          match Yuzu.ParserState.finishPure $tableId $reduceId st with
+          match Yuzu.ParserState.finishPure $tableId $reduceApp st with
           | Except.ok ($qStartCtor res) => Except.ok res
           | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
           | Except.error e => Except.error e))
       elabCommand (← `(command|
-        def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm :=
-          match Yuzu.ParserState.parseListPure $tableId $classifyId $reduceId tokens with
+        def $parseListId $binders* (tokens : List $tokTyTerm) : Except $parseErrTyTerm $startTyTerm :=
+          match Yuzu.ParserState.parseListPure $tableId $classifyApp $reduceApp tokens with
           | Except.ok ($qStartCtor res) => Except.ok res
           | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
           | Except.error e => Except.error e))
       elabCommand (← `(command|
-        def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm :=
-          match Yuzu.ParserState.parseArrayPure $tableId $classifyId $reduceId tokens with
+        def $parseArrayId $binders* (tokens : Array $tokTyTerm) : Except $parseErrTyTerm $startTyTerm :=
+          match Yuzu.ParserState.parseArrayPure $tableId $classifyApp $reduceApp tokens with
           | Except.ok ($qStartCtor res) => Except.ok res
           | Except.ok _ => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
           | Except.error e => Except.error e))
     else
       elabCommand (← `(command|
-        def $parseFnId (p : $parserId) (tok : $tokId) : Except $parseErrId $parserId :=
+        def $parseFnId $implicitBinders* (p : $parserTyTerm) (tok : $tokTyTerm) : Except $parseErrTyTerm $parserTyTerm :=
           let ⟨st⟩ := p
-          let (tid, v) := $classifyId tok
-          match Yuzu.ParserState.stepSlice $tableId $reduceId st tok tid v with
+          let (tid, v) := $classifyApp tok
+          match Yuzu.ParserState.stepSlice $tableId $reduceApp st tok tid v with
           | Except.ok st' => Except.ok ⟨st'⟩
           | Except.error e => Except.error e))
 
       if hasExtraArg then
         elabCommand (← `(command|
-          def $endOfInputId (p : $parserId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
+          def $endOfInputId $implicitBinders* (p : $parserTyTerm) : Except $parseErrTyTerm ($startTyTerm × $extraArgTyTerm) :=
             let ⟨st⟩ := p
-            match Yuzu.ParserState.finishSlice $tableId $reduceId st with
+            match Yuzu.ParserState.finishSlice $tableId $reduceApp st with
             | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
         elabCommand (← `(command|
-          def $parseListId (extra : $extraArgTyTerm) (tokens : List $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
-            match Yuzu.ParserState.parseListSlice $tableId $classifyId $reduceId extra tokens with
+          def $parseListId $binders* (extra : $extraArgTyTerm) (tokens : List $tokTyTerm) : Except $parseErrTyTerm ($startTyTerm × $extraArgTyTerm) :=
+            match Yuzu.ParserState.parseListSlice $tableId $classifyApp $reduceApp extra tokens with
             | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
         elabCommand (← `(command|
-          def $parseArrayId (extra : $extraArgTyTerm) (tokens : Array $tokId) : Except $parseErrId ($startTyTerm × $extraArgTyTerm) :=
-            match Yuzu.ParserState.parseArraySlice $tableId $classifyId $reduceId extra tokens with
+          def $parseArrayId $binders* (extra : $extraArgTyTerm) (tokens : Array $tokTyTerm) : Except $parseErrTyTerm ($startTyTerm × $extraArgTyTerm) :=
+            match Yuzu.ParserState.parseArraySlice $tableId $classifyApp $reduceApp extra tokens with
             | Except.ok ($qStartCtor res, extra') => Except.ok (res, extra')
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
       else
         elabCommand (← `(command|
-          def $endOfInputId (p : $parserId) : Except $parseErrId $startTyTerm :=
+          def $endOfInputId $implicitBinders* (p : $parserTyTerm) : Except $parseErrTyTerm $startTyTerm :=
             let ⟨st⟩ := p
-            match Yuzu.ParserState.finishSlice $tableId $reduceId st with
+            match Yuzu.ParserState.finishSlice $tableId $reduceApp st with
             | Except.ok ($qStartCtor res, _) => Except.ok res
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
         elabCommand (← `(command|
-          def $parseListId (tokens : List $tokId) : Except $parseErrId $startTyTerm :=
-            match Yuzu.ParserState.parseListSlice $tableId $classifyId $reduceId () tokens with
+          def $parseListId $binders* (tokens : List $tokTyTerm) : Except $parseErrTyTerm $startTyTerm :=
+            match Yuzu.ParserState.parseListSlice $tableId $classifyApp $reduceApp () tokens with
             | Except.ok ($qStartCtor res, _) => Except.ok res
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
         elabCommand (← `(command|
-          def $parseArrayId (tokens : Array $tokId) : Except $parseErrId $startTyTerm :=
-            match Yuzu.ParserState.parseArraySlice $tableId $classifyId $reduceId () tokens with
+          def $parseArrayId $binders* (tokens : Array $tokTyTerm) : Except $parseErrTyTerm $startTyTerm :=
+            match Yuzu.ParserState.parseArraySlice $tableId $classifyApp $reduceApp () tokens with
             | Except.ok ($qStartCtor res, _) => Except.ok res
             | Except.ok (_, _) => Except.error (Yuzu.ParseError.internalError "unexpected start value variant")
             | Except.error e => Except.error e))
