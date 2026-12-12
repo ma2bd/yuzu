@@ -16,12 +16,14 @@ An inline **Pager LR(1) / LALR(1) push-parser generator** for **Lean 4**, inspir
   - Typed `inductive Token` with per-terminal payload types
   - Optional RHS symbols (`args?(xs)` → `Option α`)
   - Operator precedence & associativity (`%left`, `%right`, `%nonassoc`, rule `[Prec]` overrides)
+  - Token fallbacks (`%fallback`), wildcards (`%wildcard`), and token classes (`%token_class`)
+  - Generic parser parameters (`yuzu Name (V : Type) [Visitor V] where ...`)
   - `%error E` custom error types (no `Inhabited` required)
   - `%extra_token Span` for attaching source spans/metadata to every token, with `Sym(sp, val)` pair bindings
   - `%extra_argument env : Env` threaded through actions
   - Pure (`=>`), fallible (`=>?` returning `Except E α`), and stateful (`=>!` returning `StateT Env (Except E) α`) actions
   - Conflict diagnostics underlined directly on offending rules
-- **Precompiled generator** (`precompileModules := true`) + compact CSR table encoding so large grammars (such as the full 274-state SMT-LIB 2.6 grammar in [Tests/Smt2Test.lean](Tests/Smt2Test.lean)) elaborate quickly.
+- **Fast, precompiled runtime** — `precompileModules := true`, O(1) flat `Int32`/`UInt32` tables, borrowed slice reductions, zero-alloc unit tokens, and tail-recursive `@[specialize]` loops (~68 MB/s parse-only on SMT-LIB 2).
 - **Translation validation (`Yuzu.Verify`)** — A `sorry`-free Jourdan–Pottier–Leroy soundness validator (`validateSoundness` + `verifiedParse_sound`) proving that every input accepted by a validated `ParseTable` has a valid CFG derivation (`Derives`).
 
 ## Quickstart
@@ -84,6 +86,10 @@ def stepExample : Except CalcParser.ParseError Int := do
 | `%algorithm pager \| lalr \| canonical` | Select LR(1) construction algorithm (default: `pager`). |
 | `%allow_conflicts` | Suppress warnings for unresolved shift/reduce or reduce/reduce conflicts. |
 | `%left` / `%right` / `%nonassoc` | Precedence & associativity levels (lowest to highest); override per rule with `[Prec]`. |
+| `%fallback Target Src+` | Statically fall back from `Src` to `Target` when `Src` has no action in the current state (zero runtime overhead). |
+| `%wildcard Tok` | Unit catch-all terminal matching any otherwise-unhandled non-EOF token. |
+| `%token_class cls Tok+` | Group terminals under `cls` (shared payload type, or `Token` for unit tokens). |
+| `yuzu Name (T : Type) [C T] where` | Generic parser parameterized over Lean type/typeclass binders. |
 | `token Name [: Ty]` | Declare a terminal symbol (with optional payload type). |
 | `start name : Ty` / `rule name : Ty` | Declare non-terminals and grouped `\| ... => ...` alternatives (`sym?` expands to `Option`). |
 | `=>` / `=>?` / `=>!` | Pure (`α`), fallible (`Except Err α`), or stateful+fallible (`StateT Extra (Except Err) α`) action. |

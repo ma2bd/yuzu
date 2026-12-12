@@ -30,10 +30,11 @@ monadic `Except`/`StateT` actions, and formal verification kernel.
    - [Semantic Action Arrows (`=>`, `=>?`, `=>!`)](#semantic-action-arrows)
    - [Precedence and Associativity Rules](#precedence-and-associativity-rules)
    - [Special Directives](#special-directives)
-6. [Error Handling and Diagnostics](#error-handling-and-diagnostics)
-7. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#algorithms-pager-lr1-lalr1-and-canonical-lr1)
-8. [Formal Verification (`Yuzu.Verify`)](#formal-verification-yuzuverify)
-9. [Programmatic API (Without Macros)](#programmatic-api-without-macros)
+6. [Generic Parsers](#generic-parsers)
+7. [Error Handling and Diagnostics](#error-handling-and-diagnostics)
+8. [Algorithms: Pager LR(1), LALR(1), and Canonical LR(1)](#algorithms-pager-lr1-lalr1-and-canonical-lr1)
+9. [Formal Verification (`Yuzu.Verify`)](#formal-verification-yuzuverify)
+10. [Programmatic API (Without Macros)](#programmatic-api-without-macros)
 
 ---
 
@@ -189,9 +190,10 @@ An opaque, pure, immutable push-parser state (`ParserState`):
   wrappers, fallible actions use `Except`, and stateful actions use `StateT Extra (Except Err)`.
 - **Built-in translation validation (`Yuzu.Verify`):** Generated tables can be checked by
   a machine-checked soundness validator directly inside Lean.
-- **Not yet implemented from Pomelo:** Error-recovery pseudo-terminal (`error`),
-  `%fallback`, `%wildcard`, `%token_class`, and generic parser type parameters
-  (`Parser<T>`).
+- **Intentionally omitted from Lemon/Pomelo:** The `error` error-recovery pseudo-terminal
+  (stack-unwinding recovery complicates verification and is rarely needed outside IDE
+  error-tolerant parsers; `yuzu` instead reports immediate `ParseError.syntaxError` with
+  exact `expected` terminals).
 
 ---
 
@@ -200,14 +202,17 @@ An opaque, pure, immutable push-parser state (`ParserState`):
 A `yuzu` block has the form:
 
 ```lean
-yuzu MyParser where
+yuzu MyParser (α : Type) [MyClass α] where
   <declarations...>
 ```
 
-Declarations inside `where` must share the same indentation level (`many1Indent`).
-Directives, `token`, `start`, and `rule` blocks may appear in any order, except that the
-relative order of `%left`, `%right`, and `%nonassoc` determines precedence levels
-(lowest first, highest last).
+Type and typeclass binders after the parser name are optional (see
+[Generic Parsers](#generic-parsers)). Declarations inside `where` must share the same
+indentation level (`many1Indent`). Directives, `token`, `start`, and `rule` blocks may
+appear in any order, except that the relative order of `%left`, `%right`, and `%nonassoc`
+determines precedence levels (lowest first, highest last). Note that `token`, `start`,
+and `rule` are contextual inside `yuzu` blocks and are **not** reserved as global Lean
+keywords.
 
 ### Terminals (`token`)
 
@@ -323,6 +328,70 @@ blocks (indent continuation lines further than the `|` bar).
 | `%left id+` | Declares left-associative precedence for one or more terminals / pseudo-terminals. |
 | `%right id+` | Declares right-associative precedence. |
 | `%nonassoc id+` | Declares non-associative precedence (conflicts resolve to syntax errors). |
+| `%fallback Target Src+` | Declares `Target` as a fallback terminal for each `Src` whenever `Src` has no direct action in the current LR state. Statically compiled into the LR table with zero runtime overhead. Either `Target` has no payload type, or every `Src` shares `Target`'s payload type. |
+| `%wildcard Tok` | Declares unit terminal `Tok` (must have no payload type) as a catch-all matching any terminal (except EOF) that has no direct or `%fallback` action in a state where `Tok` has a valid action. |
+| `%token_class cls Tok+` | Groups multiple terminals under a compound symbol `cls`. If the grouped tokens carry a shared payload type `T`, `cls` has type `T`; if all are unit tokens (and no `%extra_token`), `cls` has type `Token`, allowing actions to inspect which token matched. |
+
+#### Example: `%fallback`, `%wildcard`, and `%token_class`
+
+```lean
+yuzu SqlLikeParser where
+  token Ident : String
+  token Select : String
+  token From : String
+  token DecInt : Int
+  token HexInt : Int
+  token Plus Minus Semi Any
+
+  -- Soft keywords fall back to `Ident` when not in keyword position:
+  %fallback Ident Select From
+  -- Catch-all wildcard token:
+  %wildcard Any
+  -- Token classes (payload-bearing and unit):
+  %token_class number DecInt HexInt
+  %token_class add_op Plus Minus
+
+  start stmt : String × Int
+    | Select Ident(col) From Ident(_) number(a) add_op(op) number(b) Semi =>
+        let res := match op with | .Plus => a + b | _ => a - b
+        (col, res)
+```
+
+---
+
+## Generic Parsers
+
+A `yuzu` parser may declare arbitrary Lean type, implicit, and typeclass binders right
+after the parser name:
+
+```lean
+class MiniVisitor (V : Type) (Out Err : outParam Type) where
+  visitNum : Int → StateT V (Except Err) Out
+  visitAdd : Out → Out → StateT V (Except Err) Out
+
+yuzu VisitorParser (V : Type) {Out Err : Type} [MiniVisitor V Out Err] where
+  %error Err
+  %extra_argument vis : V
+
+  token Num : Int
+  token Plus
+  %left Plus
+
+  start expr : Out
+    | Num(n)               =>! MiniVisitor.visitNum n
+    | expr(a) Plus expr(b) =>! MiniVisitor.visitAdd a b
+```
+
+Key properties of generic `yuzu` parsers:
+- **Shared parse table:** `MyParser.table` is always a single non-generic top-level CAF,
+  never duplicated per instantiation.
+- **Smart `Token` & `ParseError` parameterization:** `Token` and `ParseError` only take
+  the generic binders if a `token` payload, `%extra_token`, or `%error` actually
+  references one of the binder names. Otherwise `MyParser.Token` stays parameter-free!
+- **Ergonomic dot notation:** Entry points (`Parser.init`, `parseList`, `parseArray`)
+  keep your exact binders, while methods on an existing `Parser` (`p.parse`,
+  `p.endOfInput`, `p.expectedTokens`, `p.extra`) turn explicit type binders into implicit
+  binders so `p.parse tok` and `p.endOfInput` infer type arguments automatically.
 
 ---
 
