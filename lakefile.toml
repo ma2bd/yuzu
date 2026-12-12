@@ -1,8 +1,12 @@
 name = "yuzu"
 version = "0.1.0"
+description = "Inline Pager LR(1) / LALR(1) push-parser generator for Lean 4 with translation validation"
+keywords = ["parser", "parser-generator", "lr1", "lalr", "pager", "lemon", "pomelo", "verification"]
+homepage = "https://ma2bd.github.io/yuzu/docs/"
 license = "MIT OR Apache-2.0"
 licenseFiles = ["LICENSE-APACHE", "LICENSE-MIT"]
 defaultTargets = ["Yuzu"]
+testDriver = "yuzu_tests"
 
 [[lean_lib]]
 name = "Yuzu"

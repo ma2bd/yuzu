@@ -1,6 +1,11 @@
 # yuzu
 
+[![CI](https://github.com/ma2bd/yuzu/actions/workflows/ci.yml/badge.svg)](https://github.com/ma2bd/yuzu/actions/workflows/ci.yml)
+[![Docs](https://github.com/ma2bd/yuzu/actions/workflows/docs.yml/badge.svg)](https://ma2bd.github.io/yuzu/docs/)
+
 An inline **Pager LR(1) / LALR(1) push-parser generator** for **Lean 4**, inspired by SQLite's [Lemon](https://sqlite.org/lemon.html) and Rust's [Pomelo](https://github.com/rodrigorc/pomelo), with a machine-checked LR(1) soundness validator.
+
+📖 **Full API & DSL Reference:** [ma2bd.github.io/yuzu/docs](https://ma2bd.github.io/yuzu/docs/Yuzu.html) (generated with [`doc-gen4`](https://github.com/leanprover/doc-gen4) from [Yuzu.lean](Yuzu.lean)).
 
 ## Features
 
@@ -16,10 +21,21 @@ An inline **Pager LR(1) / LALR(1) push-parser generator** for **Lean 4**, inspir
   - `%extra_argument env : Env` threaded through actions
   - Pure (`=>`), fallible (`=>?` returning `Except E α`), and stateful (`=>!` returning `StateT Env (Except E) α`) actions
   - Conflict diagnostics underlined directly on offending rules
-- **Precompiled generator** (`precompileModules := true`) + compact CSR table encoding so large grammars (such as the full 274-state SMT-LIB 2.6 grammar in `Tests/Smt2Test.lean`) elaborate quickly.
+- **Precompiled generator** (`precompileModules := true`) + compact CSR table encoding so large grammars (such as the full 274-state SMT-LIB 2.6 grammar in [Tests/Smt2Test.lean](Tests/Smt2Test.lean)) elaborate quickly.
 - **Translation validation (`Yuzu.Verify`)** — A `sorry`-free Jourdan–Pottier–Leroy soundness validator (`validateSoundness` + `verifiedParse_sound`) proving that every input accepted by a validated `ParseTable` has a valid CFG derivation (`Derives`).
 
 ## Quickstart
+
+Add `yuzu` to your `lakefile.toml`:
+
+```toml
+[[require]]
+name = "yuzu"
+git = "https://github.com/ma2bd/yuzu"
+rev = "main"
+```
+
+Then declare a parser inline:
 
 ```lean
 import Yuzu
@@ -58,8 +74,25 @@ def stepExample : Except CalcParser.ParseError Int := do
   p.endOfInput
 ```
 
+## Directives & Action Arrows
+
+| Construct | Meaning |
+| :--- | :--- |
+| `%error Ty` | Custom error type `ErrTy` for `=>?`/`=>!` actions (default: `Unit`). |
+| `%extra_token Ty` | Extra payload (e.g. `Span`) prepended to every `Token` constructor; destructure with `Sym(sp, val)`. |
+| `%extra_argument name : Ty` | Threaded context passed to `Parser.init` and returned from `Parser.endOfInput`. |
+| `%algorithm pager \| lalr \| canonical` | Select LR(1) construction algorithm (default: `pager`). |
+| `%allow_conflicts` | Suppress warnings for unresolved shift/reduce or reduce/reduce conflicts. |
+| `%left` / `%right` / `%nonassoc` | Precedence & associativity levels (lowest to highest); override per rule with `[Prec]`. |
+| `token Name [: Ty]` | Declare a terminal symbol (with optional payload type). |
+| `start name : Ty` / `rule name : Ty` | Declare non-terminals and grouped `\| ... => ...` alternatives (`sym?` expands to `Option`). |
+| `=>` / `=>?` / `=>!` | Pure (`α`), fallible (`Except Err α`), or stateful+fallible (`StateT Extra (Except Err) α`) action. |
+
+See the full reference manual in [Yuzu.lean](Yuzu.lean) or the [hosted API docs](https://ma2bd.github.io/yuzu/docs/Yuzu.html).
+
 ## Architecture
 
+- [`Yuzu.lean`](Yuzu.lean) — Umbrella import and complete DSL & API reference manual.
 - [`Yuzu/Grammar.lean`](Yuzu/Grammar.lean) — Pure normalized CFG representation (`Grammar`, `GrammarBuilder`, optional `?` expansion).
 - [`Yuzu/LR.lean`](Yuzu/LR.lean) — Compact `TermSet` bitsets, `NULLABLE`/`FIRST` sets, Pager LR(1) / LALR(1) / canonical LR(1) automaton construction, conflict resolution, and `.out`-style dumps.
 - [`Yuzu/Table.lean`](Yuzu/Table.lean) — Compressed-Sparse-Row (`ParseTable`) representation, binary-search lookup, and compact serialization.
@@ -68,11 +101,19 @@ def stepExample : Except CalcParser.ParseError Int := do
 - [`Yuzu/Verify.lean`](Yuzu/Verify.lean) — Machine-checked translation validation for LR(1) soundness (`Derives`, `computePastSyms`, `validateSoundness`, `verifiedParse_sound`).
 - [`Tests/Smt2Test.lean`](Tests/Smt2Test.lean) — Full SMT-LIB 2.6 command parser (108 rules, 274 Pager LR(1) states, 0 conflicts).
 
-## Building & Testing
+## Building, Testing, and Docs
 
 ```sh
 lake build
-lake exe yuzu_tests
+lake test
+```
+
+To build HTML API documentation locally with `doc-gen4`:
+
+```sh
+cd docbuild
+lake update doc-gen4
+lake build Yuzu:docs
 ```
 
 ## License

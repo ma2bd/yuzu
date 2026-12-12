@@ -4,6 +4,14 @@ import Yuzu.LR
 import Yuzu.Table
 import Yuzu.Runtime
 
+/-!
+# Inline `yuzu` DSL Command Elaborator
+
+Implements the `yuzu Name where ...` command syntax and precompiled elaborator that
+compiles an inline grammar specification into a self-contained Lean namespace with
+`Token`, `ParseError`, `Parser`, push-parser operations, and IDE conflict diagnostics.
+-/
+
 open Lean Elab Command Parser
 
 namespace Yuzu.Elab

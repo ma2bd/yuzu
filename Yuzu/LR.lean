@@ -1,6 +1,14 @@
 import Std.Data.HashMap
 import Yuzu.Grammar
 
+/-!
+# LR(1) Automaton Construction (Pager LR(1), LALR(1), Canonical LR(1))
+
+Implements compact `UInt64`-bitset `TermSet`s, `NULLABLE`/`FIRST` fixed-point
+computation, LR(1) item closures, Pager weak-compatibility state merging, operator
+precedence/associativity conflict resolution, and human-readable state dumps.
+-/
+
 namespace Yuzu
 
 /-- Compact bitset over terminal IDs `0 ..< numTerms`. -/

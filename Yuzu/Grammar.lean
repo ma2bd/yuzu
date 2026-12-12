@@ -1,5 +1,12 @@
 import Std.Data.HashMap
 
+/-!
+# Normalized Context-Free Grammar IR
+
+Defines the core grammar representation (`Grammar`, `Rule`, `Symbol`, `Prec`, `Assoc`)
+and the name-based `GrammarBuilder` used by both `Yuzu.Elab` and programmatic callers.
+-/
+
 namespace Yuzu
 
 /-- Associativity for operator precedence conflict resolution. -/

@@ -1,5 +1,12 @@
 import Yuzu.Table
 
+/-!
+# Pure Push-Parser Runtime
+
+Provides the immutable, reentrant push-parser state (`ParserState`), total fuel-bounded
+`step` / `finish` transitions, `ParseError`, and convenience drivers (`parseList`).
+-/
+
 namespace Yuzu
 
 /-- Parse error returned by the push parser. -/

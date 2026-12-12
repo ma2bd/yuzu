@@ -1,5 +1,13 @@
 import Yuzu.LR
 
+/-!
+# Compressed Sparse Row (CSR) LR(1) Parse Tables
+
+Packs LR(1) action and goto transitions into sorted per-state sparse arrays with
+`Int32`-encoded actions, binary-search lookup, expected-token queries, and compact
+string serialization (`encodeCompact` / `decodeCompact`).
+-/
+
 namespace Yuzu
 
 /-- Encode an LR `Action` into a compact `Int32`:
