@@ -103,10 +103,93 @@ def testNonAssoc : IO Unit := do
   check hasNonAssocErr "expected a nonassocError action in automaton"
   IO.println s!"testNonAssoc: PASS ({aut.numStates} states)"
 
+private inductive ArithTok where
+  | num (n : Int)
+  | plus | minus | star | slash | lparen | rparen
+  deriving Repr, BEq
+
+def testRuntimeArith : IO Unit := do
+  let .ok g := GrammarBuilder.empty
+    |>.addTerminals ["Num", "Plus", "Minus", "Star", "Slash", "LParen", "RParen"]
+    |>.addPrec .left ["Plus", "Minus"]
+    |>.addPrec .left ["Star", "Slash"]
+    |>.addPrec .right ["UMinus"]
+    |>.setStart "expr"
+    |>.addRule "expr" ["Num"]                     -- rule 1
+    |>.addRule "expr" ["expr", "Plus", "expr"]    -- rule 2
+    |>.addRule "expr" ["expr", "Minus", "expr"]   -- rule 3
+    |>.addRule "expr" ["expr", "Star", "expr"]    -- rule 4
+    |>.addRule "expr" ["expr", "Slash", "expr"]   -- rule 5
+    |>.addRule "expr" ["Minus", "expr"] (precOverride := some "UMinus") -- rule 6
+    |>.addRule "expr" ["LParen", "expr", "RParen"] -- rule 7
+    |>.build
+    | throw (IO.userError "runtime arith grammar failed")
+  let table := ParseTable.fromAutomaton (buildAutomaton g .pagerLR1)
+  let classify : ArithTok → Nat × Int
+    | .num n => (1, n)
+    | .plus => (2, 0)
+    | .minus => (3, 0)
+    | .star => (4, 0)
+    | .slash => (5, 0)
+    | .lparen => (6, 0)
+    | .rparen => (7, 0)
+  let reduceFn (ruleId : Nat) (args : Array Int) (_ : Unit) : Except String (Int × Unit) :=
+    match ruleId with
+    | 1 => .ok (args[0]!, ())
+    | 2 => .ok (args[0]! + args[2]!, ())
+    | 3 => .ok (args[0]! - args[2]!, ())
+    | 4 => .ok (args[0]! * args[2]!, ())
+    | 5 => if args[2]! == 0 then .error "div by zero" else .ok (args[0]! / args[2]!, ())
+    | 6 => .ok (-args[1]!, ())
+    | 7 => .ok (args[1]!, ())
+    | _ => .error s!"unexpected rule {ruleId}"
+
+  -- 1 + 2 * 3 = 7
+  match ParserState.parseList table classify reduceFn () [.num 1, .plus, .num 2, .star, .num 3] with
+  | .ok (7, ()) => pure ()
+  | r1 => throw (IO.userError s!"expected 7, got {repr r1}")
+
+  -- (1 + 2) * -3 = -9
+  match ParserState.parseList table classify reduceFn ()
+      [.lparen, .num 1, .plus, .num 2, .rparen, .star, .minus, .num 3] with
+  | .ok (-9, ()) => pure ()
+  | r2 => throw (IO.userError s!"expected -9, got {repr r2}")
+
+  -- 10 - 3 - 2 = 5 (left-associative)
+  match ParserState.parseList table classify reduceFn ()
+      [.num 10, .minus, .num 3, .minus, .num 2] with
+  | .ok (5, ()) => pure ()
+  | r3 => throw (IO.userError s!"expected 5, got {repr r3}")
+
+  -- Custom error on division by zero
+  match ParserState.parseList table classify reduceFn () [.num 8, .slash, .num 0] with
+  | .error (.custom "div by zero") => pure ()
+  | r4 => throw (IO.userError s!"expected div by zero, got {repr r4}")
+
+  -- Syntax error on unexpected RParen
+  let r5 := ParserState.parseList table classify reduceFn () [.num 1, .plus, .rparen]
+  match r5 with
+  | .error (.syntaxError (some .rparen) expected) =>
+    check (expected.contains "Num") s!"expected Num in {expected}"
+  | other => throw (IO.userError s!"expected syntaxError on rparen, got {repr other}")
+
+  -- Push-parser step-by-step incremental test
+  let mut p := ParserState.init (Val := Int) ()
+  for tok in [ArithTok.num 4, .star, .num 5] do
+    let (tid, v) := classify tok
+    match ParserState.step table reduceFn p tok tid v with
+    | .ok p' => p := p'
+    | .error e => throw (IO.userError s!"unexpected step error: {repr e}")
+  match ParserState.finish (Tok := ArithTok) table reduceFn p with
+  | .ok (20, ()) => pure ()
+  | r6 => throw (IO.userError s!"expected 20, got {repr r6}")
+  IO.println "testRuntimeArith: PASS"
+
 def main : IO Unit := do
   testGrammarBuilder
   testArithPrecAutomaton
   testPagerVsLalr
   testDanglingElse
   testNonAssoc
+  testRuntimeArith
   IO.println "All tests passed!"
