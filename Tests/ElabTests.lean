@@ -184,6 +184,37 @@ yuzu GenericTokParser (α : Type) where
     | Lit(x) => [x]
     | items(xs) Comma Lit(x) => xs ++ [x]
 
+-- 10. Bring-your-own external token inductive (`%token ExtLexToken`), including 0-, 1-, and 2-field ctors
+inductive ExtLexToken where
+  | Num (val : Int)
+  | Ident (span : Span) (name : String)
+  | Plus
+  | Minus
+  | Comment (text : String)
+  deriving Repr, BEq
+
+yuzu ExtTokParser where
+  %token ExtLexToken
+  %token_class op Plus Minus
+
+  start item : String × Int
+    | Ident(sp, name) op(o) Num(n) =>
+        let v := match o with | .Plus => n | _ => -n
+        (s!"{name}@{sp.startPos}", v)
+
+-- 11. Generic bring-your-own external token (`%token (ExtGenToken α)`)
+inductive ExtGenToken (α : Type) where
+  | Val (x : α)
+  | Sep
+  deriving Repr, BEq
+
+yuzu ExtGenParser (α : Type) where
+  %token (ExtGenToken α)
+
+  start vals : List α
+    | Val(x) => [x]
+    | vals(xs) Sep Val(x) => xs ++ [x]
+
 def runElabTests : IO Unit := do
   -- CalcParser tests
   match CalcParser.parseList [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
@@ -310,6 +341,22 @@ def runElabTests : IO Unit := do
       else .eof) 0 with
   | .error (.inl "bad char") => pure ()
   | other => throw (IO.userError s!"CalcParser.parseStreamWith lex error failed: {repr other}")
+
+  -- Bring-your-own external token (`%token ExtLexToken`) tests
+  let extSp : Span := { startPos := 7, endPos := 10 }
+  match ExtTokParser.parseList [ExtLexToken.Ident extSp "foo", .Minus, .Num 5] with
+  | .ok ("foo@7", -5) => pure ()
+  | other => throw (IO.userError s!"ExtTokParser failed: {repr other}")
+
+  -- Unused constructor (`Comment`) cleanly produces syntaxError
+  match ExtTokParser.parseList [ExtLexToken.Comment "hi"] with
+  | .error (.syntaxError (some (.Comment "hi")) _) => pure ()
+  | other => throw (IO.userError s!"ExtTokParser unused ctor should fail: {repr other}")
+
+  -- Generic external token (`%token (ExtGenToken α)`) test
+  match ExtGenParser.parseList Nat [ExtGenToken.Val 1, .Sep, .Val 2, .Sep, .Val 3] with
+  | .ok [1, 2, 3] => pure ()
+  | other => throw (IO.userError s!"ExtGenParser failed: {repr other}")
 
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1

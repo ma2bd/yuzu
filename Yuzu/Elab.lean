@@ -53,6 +53,10 @@ structure ParsedTokenDecl where
   name : String
   stx : Syntax
   payloadTy : Option Term
+  /-- Full constructor name when using an external `%token` inductive (else `none`). -/
+  extCtorName : Option Name := none
+  /-- Field types for external `%token` constructors (0 = unit, 1 = single, 2+ = tuple). -/
+  extFieldTys : Array Term := #[]
 
 structure ParsedNonTermDecl where
   name : String
@@ -80,6 +84,7 @@ syntax "=>!" : yuzu_arrow
 syntax "| " yuzu_rhs_item* ("[" ident "]")? yuzu_arrow withPosition(term) : yuzu_alt
 
 syntax "%error " term : yuzu_decl
+syntax "%token " term : yuzu_decl
 syntax "%extra_token " term : yuzu_decl
 syntax "%extra_argument " ident " : " term : yuzu_decl
 syntax "%extra_argument " term : yuzu_decl
@@ -148,13 +153,98 @@ private def qualSymValCtor (ctorName : Name) : Ident :=
 private def qualTokenCtor (name : String) : Ident :=
   mkIdent (`Token ++ Name.mkSimple name)
 
-/-- Build a Lean syntax term representing the `SymVal` payload type of a terminal. -/
-private def termSymValType (extraTokTy : Option Term) (payloadTy : Option Term) : CommandElabM Term := do
-  match extraTokTy, payloadTy with
-  | none, none => `(Unit)
-  | none, some pt => pure pt
-  | some et, none => pure et
-  | some et, some pt => `($et × $pt)
+/-- Combine an array of constructor field types into a single `SymVal` type:
+`#[]` -> `Unit`, `#[t]` -> `t`, `#[t0, t1, ...]` -> `t0 × (t1 × ...)`. -/
+private def tupleTermOfTypes (tys : Array Term) : CommandElabM Term := do
+  if tys.isEmpty then
+    `(Unit)
+  else
+    let mut acc := tys[tys.size - 1]!
+    for revIdx in [1:tys.size] do
+      let t := tys[tys.size - 1 - revIdx]!
+      acc ← `($t × $acc)
+    return acc
+
+/-- Build a lean term representing the `SymVal` payload type of a terminal. -/
+private def termSymValType (extraTokTy : Option Term) (td : Option ParsedTokenDecl) : CommandElabM Term := do
+  match td with
+  | some d =>
+    if d.extCtorName.isSome then
+      tupleTermOfTypes d.extFieldTys
+    else
+      match extraTokTy, d.payloadTy with
+      | none, none => `(Unit)
+      | none, some pt => pure pt
+      | some et, none => pure et
+      | some et, some pt => `($et × $pt)
+  | none =>
+    match extraTokTy with
+    | none => `(Unit)
+    | some et => pure et
+
+/-- Check whether a terminal carries no payload (and thus uses the unboxed 0-field `SymVal.empty`). -/
+private def isUnitTokenDecl (extraTokTy : Option Term) (td : Option ParsedTokenDecl) : Bool :=
+  match td with
+  | some d =>
+    if d.extCtorName.isSome then d.extFieldTys.isEmpty
+    else extraTokTy.isNone && d.payloadTy.isNone
+  | none => extraTokTy.isNone
+
+/-- Check whether a terminal supports two-argument destructuring `Sym(a, b)`. -/
+private def hasPairPayloadDecl (extraTokTy : Option Term) (td : Option ParsedTokenDecl) : Bool :=
+  match td with
+  | some d =>
+    if d.extCtorName.isSome then d.extFieldTys.size == 2
+    else extraTokTy.isSome && d.payloadTy.isSome
+  | none => false
+
+/-- Inspect an external `%token` inductive type via `MetaM`, returning its constructors
+and delaborated field types. -/
+private def inspectExternalToken
+    (binders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder))
+    (extTokTerm : Term) : CommandElabM (Array ParsedTokenDecl) := do
+  liftTermElabM do
+    Term.elabBinders binders fun _ => do
+      let tokExpr ← Term.elabType extTokTerm
+      let tokExpr ← Meta.whnf tokExpr
+      let fn := tokExpr.getAppFn
+      let args := tokExpr.getAppArgs
+      let some constName := fn.constName?
+        | throwErrorAt extTokTerm "expected an inductive type in `%token`"
+      let env ← getEnv
+      let some (.inductInfo indVal) := env.find? constName
+        | throwErrorAt extTokTerm s!"'{constName}' is not an inductive type"
+      if indVal.numIndices != 0 then
+        throwErrorAt extTokTerm s!"`%token` inductive '{constName}' cannot be an indexed family"
+      let mut out : Array ParsedTokenDecl := #[]
+      for ctorName in indVal.ctors do
+        let some (.ctorInfo ctorVal) := env.find? ctorName
+          | throwErrorAt extTokTerm s!"internal error: missing constructor '{ctorName}'"
+        let shortName := ctorName.getString!
+        let ctorTy := ctorVal.type.instantiateLevelParams ctorVal.levelParams fn.constLevels!
+        let paramArgs := args.extract 0 ctorVal.numParams
+        let instTy ← Meta.instantiateForall ctorTy paramArgs
+        let fieldTys ← Meta.forallTelescopeReducing instTy fun fvars _ => do
+          fvars.mapM fun fv => do
+            let ty ← Meta.inferType fv
+            PrettyPrinter.delab ty
+        let payloadTy ←
+          if fieldTys.isEmpty then pure none
+          else if fieldTys.size == 1 then pure (some fieldTys[0]!)
+          else pure (some (← do
+            let mut acc := fieldTys[fieldTys.size - 1]!
+            for revIdx in [1:fieldTys.size] do
+              let t := fieldTys[fieldTys.size - 1 - revIdx]!
+              acc ← `($t × $acc)
+            pure acc))
+        out := out.push {
+          name := shortName
+          stx := extTokTerm
+          payloadTy := payloadTy
+          extCtorName := some ctorName
+          extFieldTys := fieldTys
+        }
+      return out
 
 /-- Wrap `body` with a match unpacking `values[base + idx]!` for one bound RHS symbol.
 `ctors` is empty for unit symbols, length 1 for normal symbols, or length > 1 when a
@@ -275,6 +365,7 @@ def elabYuzuCmd : CommandElab := fun stx => do
   | `(yuzuCmd| yuzu $parserName:ident $binders:bracketedBinder* where $decls:yuzu_decl*) =>
     let (binderNames, namedArgs, implicitBinders) ← analyzeBinders binders
     let mut errTy : Option Term := none
+    let mut extTokTy : Option Term := none
     let mut extraTokTy : Option Term := none
     let mut extraArgTy : Option Term := none
     let mut extraArgBinder : Option Ident := none
@@ -297,6 +388,10 @@ def elabYuzuCmd : CommandElab := fun stx => do
       match d with
       | `(yuzu_decl| %error $ty:term) =>
         errTy := some ty
+      | `(yuzu_decl| %token $ty:term) =>
+        if extTokTy.isSome then
+          throwErrorAt ty "multiple `%token` directives declared"
+        extTokTy := some ty
       | `(yuzu_decl| %extra_token $ty:term) =>
         extraTokTy := some ty
       | `(yuzu_decl| %extra_argument $binder:ident : $ty:term) =>
@@ -371,9 +466,23 @@ def elabYuzuCmd : CommandElab := fun stx => do
           tokenMap := tokenMap.insert name td
       | _ => throwErrorAt d "unrecognized yuzu declaration"
 
+    -- Handle external `%token` inductive if specified
+    if let some extTy := extTokTy then
+      if !tokenDecls.isEmpty then
+        throwErrorAt extTy "cannot combine `%token` with `token` declarations"
+      if extraTokTy.isSome then
+        throwErrorAt extTy "cannot combine `%token` with `%extra_token`; define any extra fields directly on your external token inductive"
+      let extDecls ← inspectExternalToken binders extTy
+      for td in extDecls do
+        if tokenMap.contains td.name then
+          throwErrorAt extTy s!"duplicate constructor name '{td.name}' in `%token` inductive"
+        tokenDecls := tokenDecls.push td
+        tokenMap := tokenMap.insert td.name td
+
     -- Check whether `Token` or `ParseError` depend on any generic parser binders
     let tokenUsesBinders : Bool :=
       !binderNames.isEmpty && (
+        (extTokTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false ||
         (extraTokTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false ||
         tokenDecls.any fun td => (td.payloadTy.map (fun t => syntaxMentionsAny binderNames t.raw)).getD false)
     let errUsesBinders : Bool :=
@@ -398,12 +507,12 @@ def elabYuzuCmd : CommandElab := fun stx => do
       let firstName := memberIds[0]!.getId.toString
       let some firstTok := tokenMap[firstName]?
         | throwErrorAt memberIds[0]! s!"%token_class member '{firstName}' is not a declared token"
-      let allUnit := extraTokTy.isNone && firstTok.payloadTy.isNone
+      let allUnit := isUnitTokenDecl extraTokTy (some firstTok)
       let clsTy ←
         if allUnit then
           pure tokTyTerm
         else
-          termSymValType extraTokTy firstTok.payloadTy
+          termSymValType extraTokTy (some firstTok)
       let ntd : ParsedNonTermDecl := { name := clsName, stx := clsId, ty := clsTy, isStart := false }
       nonTermDecls := nonTermDecls.push ntd
       nonTermMap := nonTermMap.insert clsName ntd
@@ -411,11 +520,13 @@ def elabYuzuCmd : CommandElab := fun stx => do
         let mName := mId.getId.toString
         let some mTok := tokenMap[mName]?
           | throwErrorAt mId s!"%token_class member '{mName}' is not a declared token"
-        let mIsUnit := extraTokTy.isNone && mTok.payloadTy.isNone
+        let mIsUnit := isUnitTokenDecl extraTokTy (some mTok)
         if mIsUnit != allUnit then
           throwErrorAt mId s!"%token_class '{clsName}' cannot mix unit tokens and payload-bearing tokens"
         if allUnit then
-          let qTokCtor := qualTokenCtor mName
+          let qTokCtor := match mTok.extCtorName with
+            | some full => mkIdent full
+            | none => qualTokenCtor mName
           let body ← `($qTokCtor)
           rules := rules.push {
             stx := mId
@@ -536,13 +647,12 @@ def elabYuzuCmd : CommandElab := fun stx => do
     symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $emptyCtorId:ident))
 
     let isUnitTerm (tName : String) : Bool :=
-      extraTokTy.isNone && (tokenMap[tName]?.bind (·.payloadTy)).isNone
+      isUnitTokenDecl extraTokTy tokenMap[tName]?
 
     for tid in [1:grammar.numTerms] do
       let tName := grammar.termNames[tid]!
       if !isUnitTerm tName then
-        let pt := tokenMap[tName]?.bind (·.payloadTy)
-        let valTy ← termSymValType extraTokTy pt
+        let valTy ← termSymValType extraTokTy tokenMap[tName]?
         let cname := mkIdent (symValTermCtor tid)
         symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $valTy)))
 
@@ -588,9 +698,8 @@ def elabYuzuCmd : CommandElab := fun stx => do
             | some baseNtd => pure (baseNtd.ty, #[symValNonTermCtor baseNid])
             | none => throwErrorAt stx s!"cannot infer type of optional symbol '{nName}'"
           else if let some baseTid := termIdOf[baseName]? then
-            let pt := tokenMap[baseName]?.bind (·.payloadTy)
             let ctors := if isUnitTerm baseName then #[] else fallbackCtorsOf.getD baseTid #[symValTermCtor baseTid]
-            pure (← termSymValType extraTokTy pt, ctors)
+            pure (← termSymValType extraTokTy tokenMap[baseName]?, ctors)
           else
             throwErrorAt stx s!"unknown base symbol '{baseName}' in optional '{nName}'"
         optHelperInfo := optHelperInfo.insert nid (baseCtors, nid)
@@ -604,20 +713,36 @@ def elabYuzuCmd : CommandElab := fun stx => do
     for td in tokenDecls do
       let some tid := termIdOf[td.name]?
         | throwErrorAt td.stx s!"internal error: unknown terminal '{td.name}'"
-      let qTokCtor := qualTokenCtor td.name
       let tidLit := Syntax.mkNumLit (toString tid)
-      let alt ← match extraTokTy, td.payloadTy with
-        | none, none =>
-          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qEmptyCtor))
-        | none, some _ =>
-          let qSvCtor := qualSymValCtor (symValTermCtor tid)
-          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor v => ($tidLit, $qSvCtor v))
-        | some _, none =>
-          let qSvCtor := qualSymValCtor (symValTermCtor tid)
-          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e => ($tidLit, $qSvCtor e))
-        | some _, some _ =>
-          let qSvCtor := qualSymValCtor (symValTermCtor tid)
-          `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e v => ($tidLit, $qSvCtor (e, v)))
+      let alt ← match td.extCtorName with
+        | some fullCtor =>
+          let qTokCtor := mkIdent fullCtor
+          let nf := td.extFieldTys.size
+          if nf == 0 then
+            `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qEmptyCtor))
+          else
+            let qSvCtor := qualSymValCtor (symValTermCtor tid)
+            let vars : Array Ident := (Array.range nf).map fun k => mkIdent (Name.mkSimple s!"__v{k}")
+            let pat : Term := ⟨mkNode ``Lean.Parser.Term.app #[qTokCtor.raw, mkNullNode (vars.map (·.raw))]⟩
+            let mut valTuple : Term := vars[nf - 1]!
+            for revIdx in [1:nf] do
+              let v := vars[nf - 1 - revIdx]!
+              valTuple ← `(($v, $valTuple))
+            `(Lean.Parser.Term.matchAltExpr| | $pat => ($tidLit, $qSvCtor $valTuple))
+        | none =>
+          let qTokCtor := qualTokenCtor td.name
+          match extraTokTy, td.payloadTy with
+          | none, none =>
+            `(Lean.Parser.Term.matchAltExpr| | $qTokCtor => ($tidLit, $qEmptyCtor))
+          | none, some _ =>
+            let qSvCtor := qualSymValCtor (symValTermCtor tid)
+            `(Lean.Parser.Term.matchAltExpr| | $qTokCtor v => ($tidLit, $qSvCtor v))
+          | some _, none =>
+            let qSvCtor := qualSymValCtor (symValTermCtor tid)
+            `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e => ($tidLit, $qSvCtor e))
+          | some _, some _ =>
+            let qSvCtor := qualSymValCtor (symValTermCtor tid)
+            `(Lean.Parser.Term.matchAltExpr| | $qTokCtor e v => ($tidLit, $qSvCtor (e, v)))
       classifyAlts := classifyAlts.push alt
 
     -- 7. Emit `reduceAction`
@@ -659,7 +784,7 @@ def elabYuzuCmd : CommandElab := fun stx => do
           let item := pr.rhs[idx]!
           match r.rhs[idx]! with
           | .term tid =>
-            let hasPair := extraTokTy.isSome && (tokenMap[item.symName]?.bind (·.payloadTy)).isSome
+            let hasPair := hasPairPayloadDecl extraTokTy tokenMap[item.symName]?
             let ctors := if isUnitTerm item.symName then #[] else fallbackCtorsOf.getD tid #[symValTermCtor tid]
             expr ← wrapBinding valuesIdent baseIdent idx ctors item.binding hasPair isPureParser expr
           | .nonTerm nid =>
@@ -738,10 +863,15 @@ def elabYuzuCmd : CommandElab := fun stx => do
 
     elabCommand (← `(command| namespace $parserName))
 
-    elabCommand (← `(command|
-      inductive $tokId $tokBinders* where
-        $tokenCtors*
-      deriving Repr, BEq))
+    match extTokTy with
+    | some extTy =>
+      elabCommand (← `(command|
+        abbrev $tokId $tokBinders* := $extTy))
+    | none =>
+      elabCommand (← `(command|
+        inductive $tokId $tokBinders* where
+          $tokenCtors*
+        deriving Repr, BEq))
 
     elabCommand (← `(command|
       private inductive $svId $binders* where
