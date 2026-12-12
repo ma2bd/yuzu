@@ -132,6 +132,13 @@ def runElabTests : IO Unit := do
   | .ok "bEd" => pure ()
   | other => throw (IO.userError s!"PagerOnlyParser bEd failed: {repr other}")
 
+  -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
+  let start := 1
+  let token := 2
+  let rule := 3
+  if start + token + rule != 6 then
+    throw (IO.userError "keyword hygiene check failed")
+
   IO.println "runElabTests: PASS"
 
 end Tests.ElabTests

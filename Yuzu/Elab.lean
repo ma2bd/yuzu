@@ -85,13 +85,11 @@ syntax "%extra_argument " ident " : " term : yuzu_decl
 syntax "%extra_argument " term : yuzu_decl
 syntax "%algorithm " ident : yuzu_decl
 syntax "%allow_conflicts" : yuzu_decl
-syntax "%left " ident+ : yuzu_decl
-syntax "%right " ident+ : yuzu_decl
-syntax "%nonassoc " ident+ : yuzu_decl
-syntax "token " ident " : " term : yuzu_decl
-syntax "token " ident+ : yuzu_decl
-syntax "start " ident " : " term (colGt yuzu_alt)* : yuzu_decl
-syntax "rule " ident " : " term (colGt yuzu_alt)* : yuzu_decl
+syntax "%left " (colGt ident)+ : yuzu_decl
+syntax "%right " (colGt ident)+ : yuzu_decl
+syntax "%nonassoc " (colGt ident)+ : yuzu_decl
+syntax ident ident " : " term (colGt yuzu_alt)* : yuzu_decl
+syntax ident (colGt ident)+ : yuzu_decl
 
 syntax (name := yuzuCmd) "yuzu " ident " where" many1Indent(yuzu_decl) : command
 
@@ -224,14 +222,41 @@ def elabYuzuCmd : CommandElab := fun stx => do
         precDecls := precDecls.push (.right, ids.toList.map (·.getId.toString))
       | `(yuzu_decl| %nonassoc $ids:ident*) =>
         precDecls := precDecls.push (.nonassoc, ids.toList.map (·.getId.toString))
-      | `(yuzu_decl| token $id:ident : $ty:term) =>
-        let name := id.getId.toString
-        if tokenMap.contains name then
-          throwErrorAt id s!"duplicate token declaration '{name}'"
-        let td : ParsedTokenDecl := { name, stx := id, payloadTy := some ty }
-        tokenDecls := tokenDecls.push td
-        tokenMap := tokenMap.insert name td
-      | `(yuzu_decl| token $ids:ident*) =>
+      | `(yuzu_decl| $kw:ident $id:ident : $ty:term $alts:yuzu_alt*) =>
+        match kw.getId.toString with
+        | "token" =>
+          if !alts.isEmpty then
+            throwErrorAt alts[0]! "token declarations cannot have production alternatives"
+          let name := id.getId.toString
+          if tokenMap.contains name then
+            throwErrorAt id s!"duplicate token declaration '{name}'"
+          let td : ParsedTokenDecl := { name, stx := id, payloadTy := some ty }
+          tokenDecls := tokenDecls.push td
+          tokenMap := tokenMap.insert name td
+        | "start" =>
+          let name := id.getId.toString
+          if startName.isSome then
+            throwErrorAt id "multiple `start` non-terminals declared"
+          startName := some name
+          if !nonTermMap.contains name then
+            let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := true }
+            nonTermDecls := nonTermDecls.push ntd
+            nonTermMap := nonTermMap.insert name ntd
+          for alt in alts do
+            rules := rules.push (← parseAlt name alt)
+        | "rule" =>
+          let name := id.getId.toString
+          if !nonTermMap.contains name then
+            let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := false }
+            nonTermDecls := nonTermDecls.push ntd
+            nonTermMap := nonTermMap.insert name ntd
+          for alt in alts do
+            rules := rules.push (← parseAlt name alt)
+        | other =>
+          throwErrorAt kw s!"unknown yuzu declaration '{other}'; expected 'token', 'start', or 'rule'"
+      | `(yuzu_decl| $kw:ident $ids:ident*) =>
+        if kw.getId.toString != "token" then
+          throwErrorAt kw s!"unknown yuzu declaration '{kw.getId}'; expected 'token', 'start', or 'rule'"
         for id in ids do
           let name := id.getId.toString
           if tokenMap.contains name then
@@ -239,25 +264,6 @@ def elabYuzuCmd : CommandElab := fun stx => do
           let td : ParsedTokenDecl := { name, stx := id, payloadTy := none }
           tokenDecls := tokenDecls.push td
           tokenMap := tokenMap.insert name td
-      | `(yuzu_decl| start $id:ident : $ty:term $alts:yuzu_alt*) =>
-        let name := id.getId.toString
-        if startName.isSome then
-          throwErrorAt id "multiple `start` non-terminals declared"
-        startName := some name
-        if !nonTermMap.contains name then
-          let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := true }
-          nonTermDecls := nonTermDecls.push ntd
-          nonTermMap := nonTermMap.insert name ntd
-        for alt in alts do
-          rules := rules.push (← parseAlt name alt)
-      | `(yuzu_decl| rule $id:ident : $ty:term $alts:yuzu_alt*) =>
-        let name := id.getId.toString
-        if !nonTermMap.contains name then
-          let ntd : ParsedNonTermDecl := { name, stx := id, ty, isStart := false }
-          nonTermDecls := nonTermDecls.push ntd
-          nonTermMap := nonTermMap.insert name ntd
-        for alt in alts do
-          rules := rules.push (← parseAlt name alt)
       | _ => throwErrorAt d "unrecognized yuzu declaration"
 
     -- 2. Build normalized `Yuzu.Grammar`
