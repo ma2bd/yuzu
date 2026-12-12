@@ -563,6 +563,32 @@ def buildAutomaton (g : Grammar) (alg : LRAlgorithm := .pagerLR1) : Automaton :=
                 -- Nonassoc error or accept already present; keep earlier action
                 pure ()
 
+    -- 3. Statically materialize `%fallback` chains into missing terminal entries
+    if !g.fallbacks.isEmpty then
+      let origActMap := actMap
+      for tid in [1:nT] do
+        if !actMap.contains tid then
+          let mut cur := tid
+          let mut steps := 0
+          while steps < nT do
+            match g.fallbacks.getD cur none with
+            | none => break
+            | some fb =>
+              if let some fbAct := origActMap[fb]? then
+                if fbAct != .nonassocError then
+                  actMap := actMap.insert tid fbAct
+                break
+              cur := fb
+              steps := steps + 1
+
+    -- 4. Statically materialize `%wildcard` into any remaining missing terminal entries (excluding $EOF)
+    if let some wid := g.wildcardTerm then
+      if let some wAct := actMap[wid]? then
+        if wAct != .nonassocError then
+          for tid in [1:nT] do
+            if !actMap.contains tid then
+              actMap := actMap.insert tid wAct
+
     let actions := actMap.toArray.qsort fun a b => a.1 < b.1
     let gotos := gotoMap.toArray.qsort fun a b => a.1 < b.1
     states := states.push {

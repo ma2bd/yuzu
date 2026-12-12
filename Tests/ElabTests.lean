@@ -76,6 +76,34 @@ yuzu PagerOnlyParser where
   rule f : Unit
     | E => ()
 
+-- 4. `%fallback` test: soft keywords (`Select`, `From`) fall back to `Ident` when not in keyword position
+yuzu FallbackParser where
+  token Ident : String
+  token Select : String
+  token From : String
+  token Semi
+
+  %fallback Ident Select From
+
+  start query : String × String
+    | Select Ident(col) From Ident(tbl) Semi => (col, tbl)
+
+-- 5. `%wildcard` test: `Any` matches any token inside `Skip ... End`
+yuzu WildcardParser where
+  token Skip End
+  token Word : String
+  token Num : Int
+  token Any
+
+  %wildcard Any
+
+  start doc : Nat
+    | Skip any_seq(n) End => n
+
+  rule any_seq : Nat
+    | => 0
+    | any_seq(n) Any => n + 1
+
 def runElabTests : IO Unit := do
   -- CalcParser tests
   match CalcParser.parseList [.Num 2, .Plus, .Num 3, .Star, .Num 4] with
@@ -131,6 +159,17 @@ def runElabTests : IO Unit := do
   match PagerOnlyParser.parseList [.B, .E, .D] with
   | .ok "bEd" => pure ()
   | other => throw (IO.userError s!"PagerOnlyParser bEd failed: {repr other}")
+
+  -- FallbackParser tests: `Select` and `From` act as keywords in keyword positions
+  -- and fall back to `Ident` (preserving their String payload!) in identifier positions
+  match FallbackParser.parseList [.Select "select", .From "from", .From "from", .Select "select", .Semi] with
+  | .ok ("from", "select") => pure ()
+  | other => throw (IO.userError s!"FallbackParser failed: {repr other}")
+
+  -- WildcardParser tests: `Any` consumes arbitrary tokens (`Word`, `Num`, `Skip`) until `End`
+  match WildcardParser.parseList [.Skip, .Word "hello", .Num 42, .Skip, .Word "world", .End] with
+  | .ok 4 => pure ()
+  | other => throw (IO.userError s!"WildcardParser failed: {repr other}")
 
   -- Verify `start`, `token`, `rule` remain usable as ordinary identifiers
   let start := 1

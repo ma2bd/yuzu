@@ -59,6 +59,10 @@ structure Grammar where
   nonTermNames : Array String
   rules : Array Rule
   startNonTerm : Nat
+  /-- Fallback terminal ID per terminal (`fallbacks[src] = some dst`). -/
+  fallbacks : Array (Option Nat) := #[]
+  /-- Optional wildcard terminal ID matching any otherwise-unhandled terminal. -/
+  wildcardTerm : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 namespace Grammar
@@ -131,6 +135,8 @@ structure GrammarBuilder where
   private startName : Option String := none
   private pendingRules : Array PendingRule := #[]
   private optHelpers : Std.HashMap String String := {}
+  private pendingFallbacks : Array (String × List String) := #[]
+  private wildcardName : Option String := none
 
 namespace GrammarBuilder
 
@@ -173,6 +179,14 @@ def addPrec (b : GrammarBuilder) (assoc : Assoc) (names : List String) : Grammar
   let p : Prec := { level := b.nextPrecLevel, assoc := assoc }
   let precs := names.foldl (fun m n => m.insert n p) b.precs
   { b with precs := precs, nextPrecLevel := b.nextPrecLevel + 1 }
+
+/-- Declare `target` as the fallback terminal for each terminal in `sources`. -/
+def addFallback (b : GrammarBuilder) (target : String) (sources : List String) : GrammarBuilder :=
+  { b with pendingFallbacks := b.pendingFallbacks.push (target, sources) }
+
+/-- Declare `name` as the wildcard terminal matching any otherwise-unhandled token. -/
+def setWildcard (b : GrammarBuilder) (name : String) : GrammarBuilder :=
+  { b with wildcardName := some name }
 
 /-- Add a production rule `lhs ::= rhs`.
 Any RHS entry ending in `?` (e.g. `"args?"`) is automatically expanded into a helper
@@ -279,12 +293,34 @@ def build (b : GrammarBuilder) : Except String Grammar := do
       userIdx := none
     }
 
+  -- Resolve fallbacks
+  let mut fallbacks : Array (Option Nat) := Array.replicate b.termNames.size none
+  for (targetName, srcNames) in b.pendingFallbacks do
+    let some tgtId := b.termMap[targetName]?
+      | throw s!"fallback target '{targetName}' is not a declared terminal"
+    for srcName in srcNames do
+      let some srcId := b.termMap[srcName]?
+        | throw s!"fallback source '{srcName}' is not a declared terminal"
+      if srcId == tgtId then
+        throw s!"terminal '{srcName}' cannot fall back to itself"
+      fallbacks := fallbacks.set! srcId (some tgtId)
+
+  -- Resolve optional wildcard terminal
+  let wildcardTerm ← match b.wildcardName with
+    | none => pure none
+    | some wName =>
+      match b.termMap[wName]? with
+      | some wid => pure (some wid)
+      | none => throw s!"wildcard '{wName}' is not a declared terminal"
+
   return {
     termNames := b.termNames
     termPrecs := termPrecs
     nonTermNames := b.nonTermNames
     rules := rules
     startNonTerm := startId
+    fallbacks := fallbacks
+    wildcardTerm := wildcardTerm
   }
 
 end GrammarBuilder

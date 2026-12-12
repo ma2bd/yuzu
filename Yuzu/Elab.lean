@@ -88,6 +88,8 @@ syntax "%allow_conflicts" : yuzu_decl
 syntax "%left " (colGt ident)+ : yuzu_decl
 syntax "%right " (colGt ident)+ : yuzu_decl
 syntax "%nonassoc " (colGt ident)+ : yuzu_decl
+syntax "%fallback " ident (colGt ident)+ : yuzu_decl
+syntax "%wildcard " ident : yuzu_decl
 syntax ident ident " : " term (colGt yuzu_alt)* : yuzu_decl
 syntax ident (colGt ident)+ : yuzu_decl
 
@@ -153,12 +155,14 @@ private def termSymValType (extraTokTy : Option Term) (payloadTy : Option Term) 
   | some et, none => pure et
   | some et, some pt => `($et × $pt)
 
-/-- Wrap `body` with a match unpacking `values[base + idx]!` for one bound RHS symbol. -/
+/-- Wrap `body` with a match unpacking `values[base + idx]!` for one bound RHS symbol.
+`ctors` is empty for unit symbols, length 1 for normal symbols, or length > 1 when a
+payload-bearing terminal has `%fallback` sources sharing its payload type. -/
 private def wrapBinding
     (valuesIdent : Ident)
     (baseIdent : Ident)
     (idx : Nat)
-    (ctorName : Option Name)
+    (ctors : Array Name)
     (binding : RhsBinding)
     (hasPairPayload : Bool)
     (isPureParser : Bool)
@@ -177,25 +181,39 @@ private def wrapBinding
   match binding with
   | .none => pure body
   | .single pat =>
-    match ctorName with
-    | none =>
+    if ctors.isEmpty then
       `(match (() : Unit) with | $pat => $body)
-    | some cn =>
-      let qCtor := qualSymValCtor cn
+    else if ctors.size == 1 then
+      let qCtor := qualSymValCtor ctors[0]!
       `(match ($valuesIdent)[$idxExpr]! with
         | $qCtor $pat => $body
         | _ => $fallback)
+    else
+      let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+      for cn in ctors do
+        let qCtor := qualSymValCtor cn
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $qCtor __fb_v => some __fb_v))
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
+      `(match (match ($valuesIdent)[$idxExpr]! with $alts:matchAlt*) with
+        | some $pat => $body
+        | none => $fallback)
   | .pair a b =>
-    if !hasPairPayload then
+    if !hasPairPayload || ctors.isEmpty then
       throwErrorAt a "two-argument binding `sym(a, b)` requires `%extra_token` and a token payload type"
-    match ctorName with
-    | none =>
-      throwErrorAt a "two-argument binding `sym(a, b)` requires `%extra_token` and a token payload type"
-    | some cn =>
-      let qCtor := qualSymValCtor cn
+    if ctors.size == 1 then
+      let qCtor := qualSymValCtor ctors[0]!
       `(match ($valuesIdent)[$idxExpr]! with
         | $qCtor ($a, $b) => $body
         | _ => $fallback)
+    else
+      let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+      for cn in ctors do
+        let qCtor := qualSymValCtor cn
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $qCtor __fb_v => some __fb_v))
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
+      `(match (match ($valuesIdent)[$idxExpr]! with $alts:matchAlt*) with
+        | some ($a, $b) => $body
+        | none => $fallback)
 
 @[command_elab yuzuCmd]
 def elabYuzuCmd : CommandElab := fun stx => do
@@ -214,6 +232,8 @@ def elabYuzuCmd : CommandElab := fun stx => do
     let mut nonTermMap : Std.HashMap String ParsedNonTermDecl := {}
     let mut rules : Array ParsedRule := #[]
     let mut precDecls : Array (Assoc × List String) := #[]
+    let mut fallbackDecls : Array (Ident × Array Ident) := #[]
+    let mut wildcardDecl : Option Ident := none
     let mut startName : Option String := none
 
     -- 1. Parse all declarations inside `where`
@@ -243,6 +263,12 @@ def elabYuzuCmd : CommandElab := fun stx => do
         precDecls := precDecls.push (.right, ids.toList.map (·.getId.toString))
       | `(yuzu_decl| %nonassoc $ids:ident*) =>
         precDecls := precDecls.push (.nonassoc, ids.toList.map (·.getId.toString))
+      | `(yuzu_decl| %fallback $target:ident $srcs:ident*) =>
+        fallbackDecls := fallbackDecls.push (target, srcs)
+      | `(yuzu_decl| %wildcard $wId:ident) =>
+        if wildcardDecl.isSome then
+          throwErrorAt wId "multiple `%wildcard` directives declared"
+        wildcardDecl := some wId
       | `(yuzu_decl| $kw:ident $id:ident : $ty:term $alts:yuzu_alt*) =>
         match kw.getId.toString with
         | "token" =>
@@ -297,6 +323,24 @@ def elabYuzuCmd : CommandElab := fun stx => do
       gb := gb.setStart sName
     for (assoc, names) in precDecls do
       gb := gb.addPrec assoc names
+    for (targetId, srcIds) in fallbackDecls do
+      let tName := targetId.getId.toString
+      let some tDecl := tokenMap[tName]?
+        | throwErrorAt targetId s!"%fallback target '{tName}' is not a declared token"
+      for sId in srcIds do
+        let sName := sId.getId.toString
+        let some sDecl := tokenMap[sName]?
+          | throwErrorAt sId s!"%fallback source '{sName}' is not a declared token"
+        if tDecl.payloadTy.isSome && sDecl.payloadTy.isNone then
+          throwErrorAt sId s!"%fallback source '{sName}' has no payload type, but target '{tName}' has one"
+      gb := gb.addFallback tName (srcIds.toList.map (·.getId.toString))
+    if let some wId := wildcardDecl then
+      let wName := wId.getId.toString
+      let some wDecl := tokenMap[wName]?
+        | throwErrorAt wId s!"%wildcard '{wName}' is not a declared token"
+      if wDecl.payloadTy.isSome then
+        throwErrorAt wId s!"%wildcard token '{wName}' must not have a payload type"
+      gb := gb.setWildcard wName
     for i in [:rules.size] do
       let pr := rules[i]!
       let rhsNames := pr.rhs.toList.map (·.symName)
@@ -378,8 +422,33 @@ def elabYuzuCmd : CommandElab := fun stx => do
         let cname := mkIdent (symValTermCtor tid)
         symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $valTy)))
 
-    -- Map from optional helper nonTermId -> (Option baseCtorName, nid)
-    let mut optHelperInfo : Std.HashMap Nat (Option Name × Nat) := {}
+    -- Build reverse transitive `%fallback` map: targetTid -> all source tids that can fall back to it
+    let mut fallbackCtorsOf : Std.HashMap Nat (Array Name) := {}
+    for tid in [1:grammar.numTerms] do
+      let tName := grammar.termNames[tid]!
+      if !isUnitTerm tName then
+        let mut ctors : Array Name := #[symValTermCtor tid]
+        for srcTid in [1:grammar.numTerms] do
+          if srcTid != tid then
+            -- Walk fallback chain from srcTid to see if it reaches tid
+            let mut cur := srcTid
+            let mut steps := 0
+            let mut reaches := false
+            while steps < grammar.numTerms do
+              match grammar.fallbacks.getD cur none with
+              | none => break
+              | some fb =>
+                if fb == tid then
+                  reaches := true
+                  break
+                cur := fb
+                steps := steps + 1
+            if reaches then
+              ctors := ctors.push (symValTermCtor srcTid)
+        fallbackCtorsOf := fallbackCtorsOf.insert tid ctors
+
+    -- Map from optional helper nonTermId -> (baseCtors, nid)
+    let mut optHelperInfo : Std.HashMap Nat (Array Name × Nat) := {}
 
     for nid in [1:grammar.numNonTerms] do
       let nName := grammar.nonTermNames[nid]!
@@ -389,18 +458,18 @@ def elabYuzuCmd : CommandElab := fun stx => do
         symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : $ntTy)))
       else if nName.endsWith "?" && nName.length > 1 then
         let baseName := (nName.dropEnd 1).toString
-        let (baseTy, baseCtor) ←
+        let (baseTy, baseCtors) ←
           if let some baseNid := nonTermIdOf[baseName]? then
             match nonTermMap[baseName]? with
-            | some baseNtd => pure (baseNtd.ty, some (symValNonTermCtor baseNid))
+            | some baseNtd => pure (baseNtd.ty, #[symValNonTermCtor baseNid])
             | none => throwErrorAt stx s!"cannot infer type of optional symbol '{nName}'"
           else if let some baseTid := termIdOf[baseName]? then
             let pt := tokenMap[baseName]?.bind (·.payloadTy)
-            let ctorOpt := if isUnitTerm baseName then none else some (symValTermCtor baseTid)
-            pure (← termSymValType extraTokTy pt, ctorOpt)
+            let ctors := if isUnitTerm baseName then #[] else fallbackCtorsOf.getD baseTid #[symValTermCtor baseTid]
+            pure (← termSymValType extraTokTy pt, ctors)
           else
             throwErrorAt stx s!"unknown base symbol '{baseName}' in optional '{nName}'"
-        optHelperInfo := optHelperInfo.insert nid (baseCtor, nid)
+        optHelperInfo := optHelperInfo.insert nid (baseCtors, nid)
         symValCtors := symValCtors.push (← `(Lean.Parser.Command.ctor| | $cname:ident (_ : Option $baseTy)))
       else
         throwErrorAt stx s!"internal error: non-terminal '{nName}' has no type declaration"
@@ -467,16 +536,16 @@ def elabYuzuCmd : CommandElab := fun stx => do
           match r.rhs[idx]! with
           | .term tid =>
             let hasPair := extraTokTy.isSome && (tokenMap[item.symName]?.bind (·.payloadTy)).isSome
-            let ctorOpt := if isUnitTerm item.symName then none else some (symValTermCtor tid)
-            expr ← wrapBinding valuesIdent baseIdent idx ctorOpt item.binding hasPair isPureParser expr
+            let ctors := if isUnitTerm item.symName then #[] else fallbackCtorsOf.getD tid #[symValTermCtor tid]
+            expr ← wrapBinding valuesIdent baseIdent idx ctors item.binding hasPair isPureParser expr
           | .nonTerm nid =>
-            expr ← wrapBinding valuesIdent baseIdent idx (some (symValNonTermCtor nid)) item.binding false isPureParser expr
+            expr ← wrapBinding valuesIdent baseIdent idx #[symValNonTermCtor nid] item.binding false isPureParser expr
 
         let alt ← `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $expr)
         reduceAlts := reduceAlts.push alt
       | none =>
         -- Auto-expanded optional helper rule (`X? ::= ε` or `X? ::= X`)
-        if let some (baseCtorOpt, _) := optHelperInfo[r.lhs]? then
+        if let some (baseCtors, _) := optHelperInfo[r.lhs]? then
           if r.rhs.isEmpty then
             let alt ←
               if isPureParser then
@@ -485,25 +554,25 @@ def elabYuzuCmd : CommandElab := fun stx => do
                 `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Yuzu.ReduceResult.ok ($qLhsCtor none) $extraArgId)
             reduceAlts := reduceAlts.push alt
           else
-            let alt ← match baseCtorOpt, isPureParser with
-              | none, true =>
-                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $qLhsCtor (some ()))
-              | none, false =>
-                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Yuzu.ReduceResult.ok ($qLhsCtor (some ())) $extraArgId)
-              | some baseCtor, true =>
-                let qBaseCtor := qualSymValCtor baseCtor
-                `(Lean.Parser.Term.matchAltExpr|
-                  | $rIdLit =>
-                    match ($valuesIdent)[$baseIdent]! with
-                    | $qBaseCtor v => $qLhsCtor (some v)
-                    | _ => $qEmptyCtor)
-              | some baseCtor, false =>
-                let qBaseCtor := qualSymValCtor baseCtor
-                `(Lean.Parser.Term.matchAltExpr|
-                  | $rIdLit =>
-                    match ($valuesIdent)[$baseIdent]! with
-                    | $qBaseCtor v => Yuzu.ReduceResult.ok ($qLhsCtor (some v)) $extraArgId
-                    | _ => Yuzu.ReduceResult.error (Yuzu.ParseError.internalError "yuzu internal error: optional symbol type mismatch"))
+            let alt ←
+              if baseCtors.isEmpty then
+                if isPureParser then
+                  `(Lean.Parser.Term.matchAltExpr| | $rIdLit => $qLhsCtor (some ()))
+                else
+                  `(Lean.Parser.Term.matchAltExpr| | $rIdLit => Yuzu.ReduceResult.ok ($qLhsCtor (some ())) $extraArgId)
+              else
+                let mut innerAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+                for cn in baseCtors do
+                  let qBaseCtor := qualSymValCtor cn
+                  if isPureParser then
+                    innerAlts := innerAlts.push (← `(Lean.Parser.Term.matchAltExpr| | $qBaseCtor v => $qLhsCtor (some v)))
+                  else
+                    innerAlts := innerAlts.push (← `(Lean.Parser.Term.matchAltExpr| | $qBaseCtor v => Yuzu.ReduceResult.ok ($qLhsCtor (some v)) $extraArgId))
+                if isPureParser then
+                  innerAlts := innerAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $qEmptyCtor))
+                else
+                  innerAlts := innerAlts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => Yuzu.ReduceResult.error (Yuzu.ParseError.internalError "yuzu internal error: optional symbol type mismatch")))
+                `(Lean.Parser.Term.matchAltExpr| | $rIdLit => match ($valuesIdent)[$baseIdent]! with $innerAlts:matchAlt*)
             reduceAlts := reduceAlts.push alt
 
     -- Catch-all branch for `reduceAction`
